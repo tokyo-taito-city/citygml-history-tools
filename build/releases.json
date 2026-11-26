@@ -1,0 +1,98 @@
+{
+ "releases": [
+  {
+   "fixed": "2020-v1",
+   "tag": "v2020.0.0",
+   "official": "2020-v1",
+   "year": "2020",
+   "dataset": "13100_tokyo23-ku_2020_citygml_3_2_op",
+   "ckan": "https://www.geospatial.jp/ckan/dataset/plateau-tokyo23ku",
+   "ckan_resource_name": "CityGML",
+   "ckan_created": "2022-04-01T14:31:28.753939",
+   "url": "https://gsic-opendata.s3.ap-northeast-1.amazonaws.com/national-gov/mlit/city-bureau/3d-city-model/2020/plateau-tokyo23ku/13100_tokyo23-ku_2020_citygml_3_2_op.zip",
+   "zip_sha256": "812da30073e9989fdfe52600105861b5cd6a5d007666b663b0988b326a4f996c"
+  },
+  {
+   "fixed": "2020-v2",
+   "tag": "v2020.1.0",
+   "official": "2020-v2",
+   "year": "2020",
+   "dataset": "13100_tokyo23-ku_2020_citygml_4_2_op",
+   "ckan": "https://www.geospatial.jp/ckan/dataset/plateau-tokyo23ku",
+   "ckan_resource_name": "CityGML（v2）",
+   "ckan_created": "2023-04-10T19:07:49.067740",
+   "url": "https://assets.cms.plateau.reearth.io/assets/ec/d51c64-a47f-4a56-aa64-340d1d3c720b/13100_tokyo23-ku_2020_citygml_4_2_op.zip",
+   "zip_sha256": "6a3f4b852435f3f773a484cea82248e4e937d6233914be8d0a909f3323c1e5c9"
+  },
+  {
+   "fixed": "2022",
+   "tag": "v2022.0.0",
+   "official": "2022-v2",
+   "year": "2022",
+   "dataset": "13100_tokyo23-ku_2022_citygml_1_2_op",
+   "ckan": "https://www.geospatial.jp/ckan/dataset/plateau-tokyo23ku-2022",
+   "ckan_resource_name": "CityGML（v2）",
+   "ckan_created": "2023-03-29T10:46:44.686289",
+   "url": "https://assets.cms.plateau.reearth.io/assets/74/b317b5-a7b0-426f-ba8b-af5f777c76c5/13100_tokyo23-ku_2022_citygml_1_2_op.zip",
+   "zip_sha256": "4594ff4b0dacb374ad3b3d2b960e4c880dda253456a415ed02082a99c083bfd5"
+  },
+  {
+   "fixed": "2023",
+   "tag": "v2023.0.0",
+   "official": "2023-v3",
+   "year": "2023",
+   "dataset": "13106_taito-ku_pref_2023_citygml_1_op",
+   "ckan": "https://www.geospatial.jp/ckan/dataset/plateau-13106-taito-ku-2023",
+   "ckan_resource_name": "CityGML（v3）",
+   "ckan_created": "2024-03-20T19:07:22.482116",
+   "url": "https://assets.cms.plateau.reearth.io/assets/8f/45a852-6bdd-4025-95b5-ac9c1ab0b2f3/13106_taito-ku_pref_2023_citygml_1_op.zip",
+   "zip_sha256": "2bad772e03ab516ccb7d13d50a7ad2a829ce52825234e6a548644248fcc0959e"
+  },
+  {
+   "fixed": "2024",
+   "tag": "v2024.0.0",
+   "official": "2024-v4",
+   "year": "2024",
+   "dataset": "13106_taito-ku_city_2024_citygml_1_op",
+   "ckan": "https://www.geospatial.jp/ckan/dataset/plateau-13106-taito-ku-2024",
+   "ckan_resource_name": "CityGML（v4）",
+   "ckan_created": "2025-03-17T00:40:44.268233",
+   "url": "https://assets.cms.plateau.reearth.io/assets/27/f90235-aa3e-4b2e-937e-6c41499135d6/13106_taito-ku_city_2024_citygml_1_op.zip",
+   "zip_sha256": "213adc601e7ea3d7b001d8abf2fba1d09aba2f1996a725f29cd13e8edbc3659c"
+  },
+  {
+   "fixed": "2025",
+   "tag": "v2025.0.0",
+   "official": "2025-v5",
+   "year": "2025",
+   "dataset": "13106_taito-ku_city_2025_citygml_1_op",
+   "ckan": "https://www.geospatial.jp/ckan/dataset/plateau-13106-taito-ku-2025",
+   "ckan_resource_name": "CityGML（v5）",
+   "ckan_created": "2026-03-25T08:30:50.973597",
+   "url": "https://assets.cms.plateau.reearth.io/assets/80/45b2b1-5a88-40ab-9877-70b540b8707e/13106_taito-ku_city_2025_citygml_1_op.zip",
+   "zip_sha256": "04991f050f84c99b67daef46f069b25294816929494d1c3eb3dd8b7dc51d471a"
+  }
+ ],
+ "boundaries": [
+  [
+   "2020-v1",
+   "2020-v2"
+  ],
+  [
+   "2020-v2",
+   "2022"
+  ],
+  [
+   "2022",
+   "2023"
+  ],
+  [
+   "2023",
+   "2024"
+  ],
+  [
+   "2024",
+   "2025"
+  ]
+ ]
+}
