@@ -2,7 +2,7 @@
 # 固定点（各版の4次メッシュ・区内／リリース）を作り、準備用リポ prep に置く。各版で組み立て＝公式のバイト一致を確かめる。
 set -e
 cd "$(dirname "$0")/.."
-T=..   # projects/taito
+T=$(python3 tools/paths.py official_data)   # 公式データの場所（local_paths.json）
 ONLY="$*"
 run() {  # run <名前> <公式の udx/bldg> <メッセージの版>。引数で版を指定したときはその版だけ
   [ -n "$ONLY" ] && ! echo " $ONLY " | grep -q " $1 " && return 0
@@ -25,7 +25,7 @@ run 2023 $T/2023/13106_taito-ku_pref_2023_citygml_1_op/udx/bldg 2023-v3
 run 2022 $T/2022/13100_tokyo23-ku_2022_citygml_1_2_op/udx/bldg 2022-v2
 run 2020-v2 $T/2020/13100_tokyo23-ku_2020_citygml_4_2_op/udx/bldg 2020-v2
 V1=build/official-2020-v1; rm -rf $V1; mkdir -p $V1
-if [ -z "$ONLY" ] || echo " $ONLY " | grep -q " 2020-v1 "; then git -C $T/history archive official-2020-v1 official/udx/bldg | tar -x -C $V1; fi
+if [ -z "$ONLY" ] || echo " $ONLY " | grep -q " 2020-v1 "; then git -C $(python3 tools/paths.py official_2020v1_repo) archive official-2020-v1 official/udx/bldg | tar -x -C $V1; fi
 run 2020-v1 $V1/official/udx/bldg 2020-v1
 rm -rf $V1
 echo 完了

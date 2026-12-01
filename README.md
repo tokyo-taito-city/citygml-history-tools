@@ -3,7 +3,7 @@
 [tokyo-taito-city/citygml](https://github.com/tokyo-taito-city/citygml)（台東区の建物の CityGML を共同で保守するリポジトリ）のためのスクリプトです。
 データのリポジトリにはスクリプトを置かない決まりのため、こちらに分けています。
 
-運営：台東区 建築都市部 都市計画課
+運営：台東区 都市づくり部 都市計画課
 
 ## 使う人向け（Python 3 の標準ライブラリと git だけで動きます）
 

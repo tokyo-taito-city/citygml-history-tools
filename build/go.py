@@ -120,8 +120,9 @@ def _scopes():
     return {x.strip() for x in (m.group(1) if m else "").split(",") if x.strip()}
 
 
-def ensure_login(want_delete):
-    scopes = "workflow,delete_repo" if want_delete else "workflow"
+def ensure_login(want_delete, org=False):
+    scopes = ("workflow,delete_repo" if want_delete else "workflow") + (",admin:org" if org else "")
+    need = {"workflow", "repo"} | ({"admin:org"} if org else set())
     if sh("gh", "auth", "token")[0] == 0:      # 手元にログインの情報がある：つながるのを待ってから確かめる（回線切れをログイン切れと取り違えない）
         wait_online()
     code, out, _ = sh("gh", "api", "user")
@@ -133,12 +134,12 @@ def ensure_login(want_delete):
             stop(f"ログインできませんでした。\n{err}")
     me = json.loads(out)
     have = _scopes()
-    if "workflow" not in have or "repo" not in have:
-        say("  ログインの権限が足りないので、追加します（ブラウザが開きます）。")
+    if not need <= have:
+        say("  ログインの権限が足りないので、追加します（ブラウザが開きます。表示されたコードを入力し、Organization の行で Grant を押してから Authorize を押してください）。")
         subprocess.run(["gh", "auth", "refresh", "--hostname", "github.com", "--scopes", scopes])
         have = _scopes()
-        if "workflow" not in have or "repo" not in have:
-            stop("ログインの権限（repo・workflow）が付いていません。")
+        if not need <= have:
+            stop(f"ログインの権限（{'・'.join(sorted(need))}）が付いていません。")
     return me["login"], me["id"], have
 
 
@@ -157,6 +158,7 @@ def git_auth():
     os.environ.update(env)
 
 
+NEXT = ""
 GIT_EXTRA = {}      # 実行中に足す git の設定（tls_check）
 TLS_ERR = r"SSL certificate problem|unable to get local issuer certificate|self[- ]signed certificate|certificate verify failed"
 
@@ -249,7 +251,7 @@ def check_kit():
     ok("受け渡しの一式は、作ったときと同じ中身")
 
 
-def preflight(want_delete):
+def preflight(want_delete, org=False):
     say("\n1. 点検")
     ensure_tools()
     check_kit()
@@ -261,7 +263,7 @@ def preflight(want_delete):
         _, v, _ = sh("git", "config", "--global", key)
         if v and bad.search(v):
             stop(f"git の全体設定の {key}（{v}）は、この作業に使えない名義です。`git config --global --unset {key}` で消してください。")
-    login, uid, scopes = ensure_login(want_delete)
+    login, uid, scopes = ensure_login(want_delete, org)
     if bad.search(login):
         stop(f"gh のログイン（{login}）は、この作業に使えないアカウントです。`gh auth logout` のあと、区のアカウントでログインしてください。")
     ok(f"GitHub のログイン：{login}（ID {uid}）")
@@ -273,11 +275,19 @@ def preflight(want_delete):
     return login, uid, scopes, bad
 
 
+def releases_done(full, exp):
+    """データのリポに、すべてのリリースがあるか（積み上げが最後まで済んでいるか）。"""
+    v, _ = repo_info(full)
+    return bool(v) and not v.get("isEmpty") and all(sh("gh", "release", "view", t, "--repo", full)[0] == 0 for t in exp["tags"])
+
+
 def load_kit(kit):
     exp = json.loads((kit / "expected.json").read_text(encoding="utf-8"))
     conf = json.loads((kit / "releases.json").read_text(encoding="utf-8"))
     texts = json.loads((kit / "city_overlay" / "pr_texts.json").read_text(encoding="utf-8"))
     until = (kit / "until.txt").read_text(encoding="utf-8").strip() if (kit / "until.txt").exists() else None      # この版のリリースまでで終える一式（導入は別の回）
+    if until and exp["steps"][-1]["title"] == texts["intro_title"]:      # 導入まで含む正解表に差し替えた後は、最後（導入）まで進める（until.txt は前の回のもの）
+        until = None
     last_ok = exp["steps"][-1]["title"].startswith("[") and "仕上げ：" in exp["steps"][-1]["title"] if until else exp["steps"][-1]["title"] == texts["intro_title"]
     if set(exp["tags"]) != {r["tag"] for r in conf["releases"]} or not last_ok:
         stop(f"予行の記録（{kit.name}/expected.json）が最後まで揃っていません。")
@@ -364,10 +374,18 @@ def verify_resume(clone, exp):
     return len(commits)
 
 
+def template_dir(kit):
+    """導入の PR に使う雛形の写し。差し替えで後から入った版を使う（v3 の差し替えは city_template_snapshot_v3、v2 は _v2）。"""
+    for name in ("city_template_snapshot_v3", "city_template_snapshot_v2"):
+        if (kit / name).is_dir():
+            return kit / name
+    return kit / "city_template_snapshot"
+
+
 def run_replay(kit, clone, full, exp):
     """積み上げる。一時的な失敗（通信・時間切れ・スリープ明け）で止まったら、つながるのを待って続きから自動でやり直す。
     中身の問題（予行と違う、名義、検査の不合格）と、同じところで進まない失敗が続いた場合だけ、人を呼ぶ。"""
-    args = ["--prep", str(kit / "prep.git"), "--overlay", str(kit / "city_overlay"), "--city-template", str(kit / "city_template_snapshot"),
+    args = ["--prep", str(kit / "prep.git"), "--overlay", str(kit / "city_overlay"), "--city-template", str(template_dir(kit)),
             "--repo", str(clone), "--releases", str(kit / "releases.json"), "--github", full, "--expect", str(kit / "expected.json"),
             "--forbidden", str(HERE / "forbidden.local.txt")] + (["--until", exp["_until"]] if exp.get("_until") else [])
     stuck, last, trouble, shown = 0, -1, 0, None
@@ -438,6 +456,233 @@ def stack(kit, name, full, login, uid, label):
     ok(f"{label}：{full} の積み上げが済んだ")
 
 
+# ---- 公開前の設定と点検（公開への切り替えと、その後の設定は人が画面で行う）----
+
+REPO_SETTINGS = {"has_issues": True, "allow_merge_commit": True, "allow_squash_merge": True, "allow_rebase_merge": False,
+                 "allow_auto_merge": True, "delete_branch_on_merge": True, "allow_update_branch": False,
+                 "pull_request_creation_policy": "collaborators_only"}      # プルリクエストを作れるのは共同作業者だけ（提案は Issue で届く）
+LABELS = [("tooling", "5319e7", ".github/ の下を変えるプルリクエスト（区の担当者が付ける）"),
+          ("texture-override", "d93f0b", "既存のテクスチャ画像を同じ名前で置き換える例外（区の担当者が付ける）"),
+          ("identity-review", "0e8a16", "建物の同一性の結び付けの一括の提出（区の担当者が付ける）")]
+VARIABLES = {"CITYGML_STRICT_GATE": "1"}
+
+
+def gh_json(*args):
+    code, out, err = sh("gh", "api", *args)
+    if code:
+        return None, err
+    try:
+        return (json.loads(out) if out else {}), ""
+    except ValueError:
+        return None, out[:200]
+
+
+
+TEST_ID = 15368      # GitHub Actions のアプリの番号（必須の検査の出どころ）
+
+
+def test_target(repo, ref, bldg_dir):
+    """試験の PR に使う建物：小さい GML から順に、最初の「用途（bldg:usage）と建物 ID を持つ建物」を選ぶ（中身が同じなら、いつも同じ建物）。
+    用途を、コードリストにない値 9999 にする（自動検査のうち code-list の行だけが不合格になる。高さを文字にすると、検査の一部がエラーで止まり、試験として紛らわしい）。
+    → (ファイル名, 建物 ID, 元の値, 値を 9999 にした中身) か None"""
+    _, out, _ = sh("git", "-C", str(repo), "ls-tree", "-l", f"{ref}:{bldg_dir}")
+    files = []
+    for line in out.splitlines():
+        meta, name = line.split("\t", 1)
+        if name.endswith(".gml"):
+            files.append((int(meta.split()[3]), name))
+    for _, name in sorted(files)[:50]:
+        raw = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{bldg_dir}/{name}"], capture_output=True).stdout
+        pos = 0
+        while True:
+            start = raw.find(b"<bldg:Building ", pos)
+            if start < 0:
+                break
+            end = raw.find(b"</bldg:Building>", start)
+            if end < 0:
+                break
+            part = raw[start:end]
+            u = re.search(rb"<bldg:usage[^>]*>([^<]+)</bldg:usage>", part)
+            idm = re.search(rb"<uro:buildingID>([^<]+)</uro:buildingID>", part)
+            if u and idm and u.group(1) != b"9999":
+                s, e = start + u.start(1), start + u.end(1)
+                return name, idm.group(1).decode(), u.group(1).decode(), raw[:s] + b"9999" + raw[e:]
+            pos = end + 1
+    return None
+
+
+def test_pr_url(full, texts, building, old):
+    from urllib.parse import quote
+    t = texts["test_pr"]
+    body = t["body"].replace("{building}", building).replace("{old}", old)
+    return f"https://github.com/{full}/compare/main...{t['branch']}?quick_pull=1&title={quote(t['title'])}&body={quote(body)}"
+
+
+def push_test_branch(full, cfg, texts):
+    """試験用のブランチ（建物 1 棟の用途を、コードリストにない値にしたコミット 1 つ）を置く。公開の後に、人がリンクから PR を作るだけで試験できるように。"""
+    branch, data = texts["test_pr"]["branch"], cfg["data_dirs"][0]
+    clone = WORK / "citygml"
+    if sh("git", "-C", str(clone), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]:
+        stop("試験用のブランチを作るために main を取得できません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+    t = test_target(clone, "refs/remotes/origin/main", f"{data}/udx/bldg")
+    if t is None:
+        stop("試験に使える建物（用途と建物 ID を持つもの）が見つかりません。準備の担当に連絡してください。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+    name, bid, old, new = t
+    url = test_pr_url(full, texts, bid, old)
+    _, remote, _ = sh("git", "-C", str(clone), "ls-remote", "origin", f"refs/heads/{branch}")
+    if remote:
+        ok(f"試験用のブランチ {branch} は済み")
+        return url
+    blob = subprocess.run(["git", "-C", str(clone), "hash-object", "-w", "--stdin"], input=new, capture_output=True).stdout.decode().strip()
+    idx = WORK / "test_index"
+    idx.unlink(missing_ok=True)
+    env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+    run = lambda *a: subprocess.run(["git", "-C", str(clone), *a], env=env, capture_output=True, text=True, check=True).stdout.strip()
+    run("read-tree", "refs/remotes/origin/main")
+    run("update-index", "--cacheinfo", f"100644,{blob},{data}/udx/bldg/{name}")
+    tree = run("write-tree")
+    idx.unlink(missing_ok=True)
+    c = run("commit-tree", tree, "-p", "refs/remotes/origin/main", "-m", f"{texts['test_pr']['title']}\n\nBuilding: {bid}")
+    if sh("git", "-C", str(clone), "push", "-q", "origin", f"{c}:refs/heads/{branch}")[0]:
+        stop(f"試験用のブランチ {branch} を置けません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+    ok(f"試験用のブランチ {branch} を置いた（建物 {bid} の用途 {old} → 9999）")
+    return url
+
+def prepublic(full, cfg, texts, exp):
+    """公開の前にできる設定（リポの設定・ラベル・変数）を行い、確かめられることを点検する。済んでいる設定は変えない（何度走らせてもよい）。
+    公開への切り替え、Actions の有効化、ブランチの規則、試験は行わない（手順書の D・E。人が画面で行う）。"""
+    say("\n6. 公開の前の設定と点検")
+    owner = full.split("/")[0]
+    v, err = gh_json(f"repos/{full}")
+    if v is None:
+        stop(f"リポの設定を読めません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+    if v.get("visibility") != "private":
+        stop(f"{full} は既に非公開ではありません（{v.get('visibility')}）。公開の前の設定は、非公開の間に行うものです。手順書の D から進めてください。")
+    # (1) リポの設定（手順書 C-2）
+    diff = {k: want for k, want in REPO_SETTINGS.items() if v.get(k) != want}
+    if diff:
+        args = []
+        for k, want in diff.items():
+            args += ["-F", f"{k}={str(want).lower()}"] if isinstance(want, bool) else ["-f", f"{k}={want}"]
+        code, _, err = sh("gh", "api", "-X", "PATCH", f"repos/{full}", *args)
+        if code:
+            stop(f"リポの設定を変えられません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        v, _ = gh_json(f"repos/{full}")
+        bad = [k for k, want in REPO_SETTINGS.items() if (v or {}).get(k) != want]
+        if bad:
+            stop(f"リポの設定が反映されていません：{'、'.join(bad)}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        ok("リポの設定（Issues、プルリクエストの作成は共同作業者だけ、マージの方法、自動マージ、ブランチの更新の提案は無効、マージ後にブランチを消す）を行った")
+    else:
+        ok("リポの設定は済み")
+    # (2) ラベル（手順書 C-3）
+    made = []
+    for name, color, desc in LABELS:
+        if sh("gh", "api", f"repos/{full}/labels/{name}")[0]:
+            code, _, err = sh("gh", "api", "-X", "POST", f"repos/{full}/labels", "-f", f"name={name}", "-f", f"color={color}", "-f", f"description={desc}")
+            if code:
+                stop(f"ラベル {name} を作れません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+            made.append(name)
+    ok(f"ラベル（{'、'.join(n for n, _, _ in LABELS)}）" + ("を作った：" + "、".join(made) if made else "は済み"))
+    # (3) 変数（手順書 D-3。非公開の間に作れる）
+    for name, value in VARIABLES.items():
+        cur, _ = gh_json(f"repos/{full}/actions/variables/{name}")
+        if cur is None:
+            code, _, err = sh("gh", "api", "-X", "POST", f"repos/{full}/actions/variables", "-f", f"name={name}", "-f", f"value={value}")
+        elif cur.get("value") != value:
+            code, _, err = sh("gh", "api", "-X", "PATCH", f"repos/{full}/actions/variables/{name}", "-f", f"value={value}")
+        else:
+            ok(f"変数 {name}={value} は済み")
+            continue
+        if code:
+            stop(f"変数 {name} を設定できません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        ok(f"変数 {name}={value} を設定した")
+    if gh_json(f"repos/{full}/actions/variables/CITYGML_CI")[0] is not None:
+        stop("変数 CITYGML_CI があります。自動検査が止まるので、Settings → Secrets and variables → Actions → Variables で消してから、もう一度起動してください。")
+
+    # (4) Organization のプロフィールと、確認を求めるチーム（手順書 C。admin:org の権限で行う）
+    prof = texts["org_profile"]
+    org, _ = gh_json(f"orgs/{owner}")
+    if org is None:
+        stop(f"Organization {owner} の設定を読めません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+    diff = {k: v for k, v in prof.items() if org.get(k) != v}
+    if diff:
+        args = []
+        for k, v in diff.items():
+            args += ["-f", f"{k}={v}"]
+        code, _, err = sh("gh", "api", "-X", "PATCH", f"orgs/{owner}", *args)
+        if code:
+            stop(f"Organization のプロフィールを設定できません（Owner であること、ログインの権限 admin:org を確かめてください）：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        ok("Organization のプロフィール（表示名・説明・場所）を設定した")
+    else:
+        ok("Organization のプロフィールは済み")
+    team, _ = gh_json(f"orgs/{owner}/teams/maintainers")
+    if team is None:
+        code, _, err = sh("gh", "api", "-X", "POST", f"orgs/{owner}/teams", "-f", "name=maintainers", "-f", "privacy=closed",
+                          "-f", "description=台東区の建物3D都市モデルの確認を担当するチーム")
+        if code:
+            stop(f"チーム maintainers を作れません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        ok("チーム maintainers を作った（Visible）")
+    elif team.get("privacy") != "closed":
+        if sh("gh", "api", "-X", "PATCH", f"orgs/{owner}/teams/maintainers", "-f", "privacy=closed")[0]:
+            stop("チーム maintainers を Visible にできません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        ok("チーム maintainers を Visible にした")
+    perm, _ = gh_json(f"orgs/{owner}/teams/maintainers/repos/{full}", "-H", "Accept: application/vnd.github.v3.repository+json")
+    if not (perm or {}).get("permissions", {}).get("push"):
+        code, _, err = sh("gh", "api", "-X", "PUT", f"orgs/{owner}/teams/maintainers/repos/{full}", "-f", "permission=push")
+        if code:
+            stop(f"チーム maintainers に {full} の Write の権限を与えられません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        ok(f"チーム maintainers に {full} の Write の権限を与えた")
+    else:
+        ok("チーム maintainers の権限は済み")
+    # (5) 試験用のブランチ（手順書 E。公開の後に、人がリンクから PR を作る）
+    url = push_test_branch(full, cfg, texts)
+    (WORK / "試験のPRを作るリンク.txt").write_text(url + "\n", encoding="utf-8")
+
+    # (6) 点検（手順書 B・C。直すのは人。ここでは止めずに一覧にする）
+    rows, todo = [], []
+
+    def row(good, text, fix=None):
+        rows.append(("OK  " if good else "要対応 ") + text)
+        if not good and fix:
+            todo.append(fix)
+
+    main_cfg, _ = gh_json(f"repos/{full}/contents/4dcitygml.json", "-H", "Accept: application/vnd.github.raw")
+    want = {k: cfg[k] for k in ("tools", "min_hub", "proposal_reviewers")}
+    row(main_cfg is not None and all(main_cfg.get(k) == x for k, x in want.items()),
+        "main の 4dcitygml.json（" + "、".join(f"{k}={x}" for k, x in want.items()) + "）", "main の 4dcitygml.json が導入の内容と違います。準備の担当に連絡してください。")
+    rel, _ = gh_json(f"repos/{full}/releases?per_page=100")
+    tags = {r["tag_name"] for r in rel or []}
+    row(set(exp["tags"]) <= tags, f"リリース {len(set(exp['tags']) & tags)}／{len(exp['tags'])}", "リリースが揃っていません。準備の担当に連絡してください。")
+    prs, _ = gh_json(f"repos/{full}/pulls?state=closed&per_page=5&sort=updated&direction=desc")
+    row(any(p["title"] == texts["intro_title"] and p.get("merged_at") for p in prs or []), f"導入のプルリクエスト（{texts['intro_title']}）がマージ済み")
+    org, _ = gh_json(f"orgs/{owner}")
+    row(all((org or {}).get(k) == v for k, v in prof.items()), "Organization のプロフィール（表示名・説明・場所）")
+    tfa = (org or {}).get("two_factor_requirement_enabled")
+    row(tfa is True, "Organization：2要素認証が必須" if tfa is not None else "Organization：2要素認証が必須か（読めませんでした）",
+        "Organization の Settings → Authentication security で、2要素認証を必須にする（手順書 C-1）")
+    mdi = (org or {}).get("members_can_delete_issues")
+    row(mdi is True, "Organization：管理者が Issue を消せる" + ("" if mdi is not None else "か（読めませんでした）"),
+        "Organization の Member privileges で「Allow repository administrators to delete issues」を有効にする（手順書 C）")
+    team, _ = gh_json(f"orgs/{owner}/teams/maintainers")
+    if team is None:
+        row(False, "チーム maintainers がありません", "チーム maintainers を作り、citygml に Write の権限を与える（手順書 C-1）")
+    else:
+        row(team.get("privacy") == "closed", "チーム maintainers が Visible", "チーム maintainers を Visible にする（手順書 C-1）")
+        perm, _ = gh_json(f"orgs/{owner}/teams/maintainers/repos/{full}", "-H", "Accept: application/vnd.github.v3.repository+json")
+        p = (perm or {}).get("permissions", {})
+        row(bool(p.get("push")), "チーム maintainers が citygml に Write 以上", "チーム maintainers に citygml の Write の権限を与える（手順書 C-1）")
+    collab, _ = gh_json(f"repos/{full}/collaborators?permission=push&per_page=100")
+    n = len(collab or [])
+    row(n >= 2, f"書き込める人 {n} 人（2 人以上）", "書き込める人を 2 人以上にする（提案者本人の OK は数えないため。手順書 C-1）")
+    rows.append("確認  README の表示は、画面で読んで確かめてください（手順書 B）")
+    text = "公開の前の点検（" + time.strftime("%Y-%m-%d %H:%M") + "）\n" + "\n".join("  " + r for r in rows)
+    if todo:
+        text += "\n\n公開の前に、人が行うこと：\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(todo, 1))
+    say("\n" + text)
+    (WORK / "公開前の点検.txt").write_text(text + "\n", encoding="utf-8")
+    return todo
+
+
 # ---- 自己診断（仮のデータ）----
 
 def selftest(owner, login, uid, scopes):
@@ -471,11 +716,8 @@ def push_tools(full, login, uid, bad):
         if p.is_file() and p.suffix in (".py", ".sh", ".json", ".md", ".cmd", ""):
             for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
                 if bad.search(line) and "GENERIC = [" not in line and "帰属行" not in line:
-                    stop(f"道具のリポの中身に想定外の文字列：{p.name}")
+                    stop(f"道具のリポの中身に想定外の文字列：{p.name}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
     empty = ensure_repo(full)
-    if not empty:
-        ok(f"{full} には既に中身がある（置き直さない）")
-        return
     clone = WORK / "tools-push"
     if clone.exists():
         shutil.rmtree(clone, onerror=_rm_ro)
@@ -486,10 +728,113 @@ def push_tools(full, login, uid, bad):
     _, tracked, _ = sh("git", "-C", str(clone), "ls-files", check=True)
     for f in tracked.splitlines():      # 実行の印は、どの OS で積んでも同じにする（Windows には実行の印がなく、そのままだと .sh の印が落ちる）
         sh("git", "-C", str(clone), "update-index", "--chmod=" + ("+x" if f.endswith(".sh") else "-x"), "--", f, check=True)
-    for c in (["commit", "-q", "-m", "最初のコミット：組み立て・履歴のスクリプトと、履歴を作った道具"], ["remote", "add", "origin", f"https://github.com/{full}.git"]):
-        sh("git", "-C", str(clone), *c, check=True)
+    sh("git", "-C", str(clone), "remote", "add", "origin", f"https://github.com/{full}.git", check=True)
+    tls_check(clone)      # 道具のリポだけを設定するときも、証明書の確かめ方の切り替えを試す
+    if empty:
+        sh("git", "-C", str(clone), "commit", "-q", "-m", "最初のコミット：組み立て・履歴のスクリプトと、履歴を作った道具", check=True)
+        sh("git", "-C", str(clone), "push", "-q", "origin", "main", check=True)
+        ok(f"{full} に置いた")
+        return
+    # 既に中身がある：同じなら何もしない。違えば、今ある履歴の上に更新のコミットを1つ足す（履歴は書き換えない）
+    sh("git", "-C", str(clone), "fetch", "-q", "origin", "main", check=True)
+    _, tree, _ = sh("git", "-C", str(clone), "write-tree", check=True)
+    _, rtree, _ = sh("git", "-C", str(clone), "rev-parse", "FETCH_HEAD^{tree}", check=True)
+    if tree.strip() == rtree.strip():
+        ok(f"{full} は、この一式の中身と同じ（置き直さない）")
+        return
+    _, parent, _ = sh("git", "-C", str(clone), "rev-parse", "FETCH_HEAD", check=True)
+    _, c, _ = sh("git", "-C", str(clone), "commit-tree", tree.strip(), "-p", parent.strip(), "-m", "道具の更新：4dcitygml の導入に合わせた版", check=True)
+    sh("git", "-C", str(clone), "update-ref", "refs/heads/main", c.strip(), check=True)
     sh("git", "-C", str(clone), "push", "-q", "origin", "main", check=True)
-    ok(f"{full} に置いた")
+    ok(f"{full} を更新した（コミットを1つ追加）")
+
+
+def check_public(full, tools, cfg, texts):
+    """公開の後の確かめ（start_check.cmd・go.py --check）。設定は何も変えない（読み取るだけ）。結果を「結果_公開後.txt」に書く。"""
+    say("\n公開の後の確かめ（何も変えません。読み取るだけです）")
+    owner = full.split("/")[0]
+    rows, todo = [], []
+
+    def row(good, text, fix=None):
+        rows.append(("OK  " if good else "要対応 ") + text)
+        if not good and fix:
+            todo.append(fix)
+
+    for name in (full, tools):
+        v, _ = gh_json(f"repos/{name}")
+        row((v or {}).get("visibility") == "public", f"{name} が公開", f"{name} を公開に切り替える（手順書 D-1）")
+    v, _ = gh_json(f"repos/{full}")
+    row(all((v or {}).get(k) == want for k, want in REPO_SETTINGS.items()), "リポの設定（Issues、プルリクエストの作成は共同作業者だけ、マージの方法、自動マージ、ブランチの更新の提案は無効、マージ後にブランチを消す）",
+        "リポの設定が変わっています。準備の担当に連絡してください。")
+    ap, _ = gh_json(f"repos/{full}/actions/permissions")
+    row(bool((ap or {}).get("enabled")), "Actions が有効", "Actions を有効にする（手順書 D-2）")
+    fk, _ = gh_json(f"repos/{full}/actions/permissions/fork-pr-contributor-approval")
+    if fk is None:
+        rows.append("確認  外部の人のフォークからの PR の承認の設定は、画面で確かめてください（手順書 D-2）")
+    else:
+        row(fk.get("approval_policy") == "all_external_contributors", "外部の人のフォークからの PR は、すべて承認が要る", "手順書 D-2 の承認の設定をする")
+    var, _ = gh_json(f"repos/{full}/actions/variables/CITYGML_STRICT_GATE")
+    row((var or {}).get("value") == "1", "変数 CITYGML_STRICT_GATE=1", "変数 CITYGML_STRICT_GATE を 1 にする")
+    row(gh_json(f"repos/{full}/actions/variables/CITYGML_CI")[0] is None, "変数 CITYGML_CI がない", "変数 CITYGML_CI を消す")
+    rules, _ = gh_json(f"repos/{full}/rules/branches/main")
+    by = {}
+    for r in rules or []:
+        by.setdefault(r["type"], []).append(r.get("parameters") or {})
+    pr = (by.get("pull_request") or [{}])[0]
+    checks = {(c.get("context"), c.get("integration_id")) for p in by.get("required_status_checks", []) for c in p.get("required_status_checks", [])}
+    strict = any(p.get("strict_required_status_checks_policy") for p in by.get("required_status_checks", []))
+    good = ("deletion" in by and "non_fast_forward" in by and "pull_request" in by and pr.get("required_approving_review_count") == 0
+            and not pr.get("require_code_owner_review") and pr.get("required_review_thread_resolution")
+            and {("analyze", TEST_ID), ("ci-report", TEST_ID)} <= checks and not strict)
+    row(good, "main のブランチの規則（削除・強制 push の禁止、PR が必須、承認 0、Code Owners なし、会話の解決、必須の検査 analyze・ci-report（GitHub Actions）、最新化は求めない）",
+        "ブランチの規則を、一式の ruleset_main.json の読み込みで作る（手順書 D-3。読み込めない場合は、同じ節の「手で設定する場合」の手順で作る）")
+    # 試験の PR（手順書 E）
+    branch = texts["test_pr"]["branch"]
+    prs, _ = gh_json(f"repos/{full}/pulls?state=all&head={owner}:{branch}")
+    numfile = WORK / "試験のPR番号.txt"      # 閉じてブランチを消した後は、ブランチ名では見つからないことがあるので、番号を控えておく
+    if prs:
+        numfile.write_text(str(prs[0]["number"]) + "\n", encoding="utf-8")
+    elif numfile.exists():
+        one, _ = gh_json(f"repos/{full}/pulls/{numfile.read_text(encoding='utf-8').strip()}")
+        prs = [one] if one else []
+    link = (WORK / "試験のPRを作るリンク.txt").read_text(encoding="utf-8").strip() if (WORK / "試験のPRを作るリンク.txt").exists() else ""
+    if not prs:
+        row(False, "試験の PR がまだありません", "手順書 E のリンクから試験の PR を作り、数分待ってから、もう一度確かめる")
+    else:
+        p = prs[0]
+        d, _ = gh_json(f"repos/{full}/pulls/{p['number']}")
+        cr, _ = gh_json(f"repos/{full}/commits/{p['head']['sha']}/check-runs")
+        an = [c for c in (cr or {}).get("check_runs", []) if c.get("name") == "analyze"]
+        concl = an[0].get("conclusion") if an else None
+        rows.append(f"記録  試験の PR：{p['html_url']}")
+        if an:
+            rows.append(f"記録  analyze の実行：{an[0].get('html_url')}")
+        if concl is None:
+            row(False, "試験の PR の analyze がまだ終わっていません", "数分待ってから、もう一度確かめる")
+        else:
+            row(concl == "failure", f"試験の PR の analyze が不合格（{concl}）",
+                "不正な値なのに analyze が不合格になりません。運用を始めず、準備の担当に連絡してください")
+            if p["state"] == "open":
+                row((d or {}).get("mergeable_state") == "blocked", f"試験の PR はマージできない（{(d or {}).get('mergeable_state')}）",
+                    "検査が不合格なのにマージできる状態です。運用を始めず、準備の担当に連絡してください")
+                todo.append("試験の PR を、マージせずに閉じ（Close pull request）、ブランチを消す（Delete branch）")
+            else:
+                row(not p.get("merged_at"), "試験の PR は、マージせずに閉じてある", "試験の PR がマージされています。準備の担当に連絡してください")
+                br = sh("gh", "api", f"repos/{full}/branches/{branch}")[0] == 0
+                if br:
+                    todo.append(f"試験用のブランチ {branch} を消す（閉じた PR の画面の Delete branch）")
+    org, _ = gh_json(f"orgs/{owner}")
+    row(all((org or {}).get(k) == v for k, v in texts["org_profile"].items()), "Organization のプロフィール")
+    row((org or {}).get("two_factor_requirement_enabled") is True, "Organization：2要素認証が必須", "2要素認証を必須にする（手順書 C）")
+    row((org or {}).get("members_can_delete_issues") is True, "Organization：管理者が Issue を消せる", "Member privileges で Issue の削除を許可する（手順書 C）")
+    text = f"公開の後の確かめ（{time.strftime('%Y-%m-%d %H:%M')}）\n" + "\n".join("  " + r for r in rows)
+    if link and not prs:
+        text += f"\n\n試験の PR を作るリンク：\n  {link}"
+    text += ("\n\n人が行うこと：\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(todo, 1))) if todo else "\n\nすべて済んでいます。このファイルを準備の担当に渡してください。"
+    say("\n" + text)
+    out = WORK / "結果_公開後.txt"
+    out.write_text(text + "\n", encoding="utf-8")
+    say(f"\n記録：{out}")
 
 
 def summary(full, tools, t0):
@@ -500,7 +845,7 @@ def summary(full, tools, t0):
   道具のリポ：  https://github.com/{tools}（非公開）
 
 どちらも非公開のままです。
-このあと行うこと（今回の作業の外）：画面での確認、4dcitygml の導入、公開への切り替えと、その後の設定。
+このあと行うこと（今回の作業の外）：{NEXT}
 記録：{LOG}
 """
     say(text)
@@ -513,16 +858,31 @@ def main():
     LOG = WORK / f"log_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     say("区の公式リポへの積み上げ（最初のコミットから、各年度のリリースまで）")
     want_delete = "--no-delete" not in sys.argv
-    login, uid, scopes, bad = preflight(want_delete)
+    checking = "--check" in sys.argv
+    login, uid, scopes, bad = preflight(want_delete, org=not checking and "--tools-only" not in sys.argv)
     cfg = json.loads((HERE / "city_overlay" / "4dcitygml.json").read_text(encoding="utf-8"))
     texts = json.loads((HERE / "city_overlay" / "pr_texts.json").read_text(encoding="utf-8"))
     full, tools = cfg["repo"], texts["tools_repo"]
     owner = full.split("/")[0]
+    if "--tools-only" in sys.argv:      # 道具のリポだけを設定する（データのリポには触れない）
+        say(f"\n道具のリポ（{tools}）だけを設定します。無ければ空の非公開リポとして作り、中身が違えば更新のコミットを1つ足します。\n  GitHub のアカウント：{login}")
+        ask(f"よければ、道具のリポの名前（{tools}）を入力してください。", expect=tools)
+        git_auth()
+        push_tools(tools, login, uid, bad)
+        say(f"\n完了しました：https://github.com/{tools}（非公開のままです）")
+        return
+    if checking:      # 公開の後の確かめ（読み取るだけ）
+        check_public(full, tools, cfg, texts)
+        return
     exp = load_kit(HERE)
+    global NEXT
+    NEXT = ("画面での確認、4dcitygml の導入、公開への切り替えと、その後の設定。" if exp.get("_until") else
+            "上の「公開の前の点検」（" + str(WORK / "公開前の点検.txt") + "）を見たうえで、手順書（導入と公開の手順書.html）の B から進めてください。")
 
     say("\n2. 確認")
     say(f"  GitHub のアカウント：{login}\n  データのリポ：{full}\n  道具のリポ：  {tools}\n  （無ければ、空の非公開リポとして作ります）\n"
-        f"  手順 {len(exp['steps'])}、リリース {len(exp['tags'])}。5〜7 時間かかります。電源につなぎ、ノートの蓋は閉じないでください。")
+        f"  手順 {len(exp['steps'])}、リリース {len(exp['tags'])}。" + ("積み上げは済んでいるので、導入と公開の前の設定だけです（10〜20 分）。" if releases_done(full, exp) else
+                                                                 "5〜7 時間かかります。電源につなぎ、ノートの蓋は閉じないでください。"))
     conf = WORK / "confirmed.txt"
     if not conf.exists() or conf.read_text(encoding="utf-8") != f"{login} {full}":
         ask(f"このアカウントとリポで始めます。よければ、データのリポの名前（{full}）を入力してください。", expect=full)
@@ -535,10 +895,15 @@ def main():
     autostart(True)
     try:
         git_auth()
-        selftest(owner, login, uid, scopes)
+        if releases_done(full, exp):      # 6つのリリースまで積み上げ済み：GitHub への一連の操作は確かめられているので、自己診断は省く
+            ok("積み上げ（6つのリリースまで）は済んでいるので、自己診断は省きます")
+        else:
+            selftest(owner, login, uid, scopes)
         say("\n4. 本番の積み上げ")
         stack(HERE, "citygml", full, login, uid, "本番")
         push_tools(tools, login, uid, bad)
+        if not exp.get("_until"):      # 導入まで済んだ後だけ（積み上げの途中で止める回は、公開の前の設定をしない）
+            prepublic(full, cfg, texts, exp)
     except SystemExit as e:
         if e.code not in (0, None):      # 人が見る必要のある止まり方：再起動の後に自動で始めない
             autostart(False)

@@ -46,6 +46,8 @@ from pathlib import Path
 
 from lxml import etree
 
+import paths
+
 BASE = Path(__file__).resolve().parent.parent
 LABEL = {
     "GROUPADD": "追加", "GROUPDEL": "削除",
@@ -122,7 +124,7 @@ class Codelists:
 def codelists_for(version):
     conf = json.loads((BASE / "releases.json").read_text(encoding="utf-8"))
     ds = next(r["dataset"] for r in conf["releases"] if r["fixed"] == version)
-    z = sorted(BASE.parent.glob(f"*/{ds}.zip"))
+    z = sorted(paths.OFFICIAL_DATA.glob(f"*/{ds}.zip"))
     return Codelists(z[0] if z else None)
 
 

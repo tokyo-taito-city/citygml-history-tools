@@ -42,9 +42,9 @@ EDITION_LAST = "iur-3.2"
 INTRO = re.compile(r"<!-- intro:start -->.*?<!-- intro:end -->\n?", re.S)
 FIRST = re.compile(r"<!-- first:start -->.*?<!-- first:end -->\n?", re.S)
 MARK = re.compile(r"<!-- (?:intro|first):(?:start|end) -->\n?")
-TEMPLATE_SKIP = {"README.md", "LICENSE", "NOTICE", "4dcitygml.json.example", "theme.json.example"}
+TEMPLATE_SKIP = {"README.md", "LICENSE", "NOTICE", "4dcitygml.json.example", "theme.json.example", ".github/dependabot.yml"}     # dependabot.yml は雛形だけのもの（都市のリポには置かない）
 FIRST_FILES = ("README.md", ".gitattributes")      # 積み上げの間に置くのは、短い README と、改行を変換しない設定だけ
-INTRO_FILES = ("4dcitygml.json", "theme.json", ".github/CODEOWNERS", "README.md", "NOTICE", "LICENSE", "provenance/yearly/README.md")   # 導入の PR で入る
+INTRO_FILES = ("4dcitygml.json", "theme.json", ".github/CODEOWNERS", "README.md", "NOTICE", "LICENSE", "provenance/yearly/README.md")   # 導入の PR で入る（このほか、city_overlay の docs/ の下にある文書）
 
 
 def forbidden(path=None):
@@ -182,7 +182,7 @@ class Replay:
     def overlay_file(self, name, phase):
         src = "README.first.md" if (name == "README.md" and phase == "first") else name     # 積み上げの間の README は短い別のもの。最終の README は導入の PR で入る
         data = (self.overlay / src).read_bytes()
-        if name == "4dcitygml.json":
+        if name == "4dcitygml.json" and self.texts.get("config_name"):      # 仮の一式（自己診断）だけ：旧い形の宣言に版を書き込む。本番の宣言（v2 の形）は、置いてあるとおりに使う
             cfg, out = json.loads(data.decode("utf-8")), {}
             for k, v in cfg.items():
                 out[k] = v
@@ -621,9 +621,13 @@ class Replay:
         files = []
         for p in sorted(ct.rglob("*")):
             rel = p.relative_to(ct).as_posix()
-            if p.is_file() and rel not in TEMPLATE_SKIP and not rel.startswith(".git/") and rel != ".source.json" and p.name != ".DS_Store":
+            if p.is_file() and rel not in TEMPLATE_SKIP and not rel.startswith(".git/") and rel != ".source.json" and p.name not in (".DS_Store", "Thumbs.db", "desktop.ini"):      # OS が勝手に置くファイルは入れない
                 files.append((rel, p.read_bytes()))
-        for n in INTRO_FILES:
+        extra = tuple(q.relative_to(self.overlay).as_posix() for q in sorted((self.overlay / "docs").rglob("*"), key=lambda q: q.relative_to(self.overlay).parts)
+                      if q.is_file() and q.suffix == ".md") if (self.overlay / "docs").is_dir() else ()      # 区の側で足す文書（日本語の手引きなど）
+        it = self.overlay / ".github" / "ISSUE_TEMPLATE"      # Issue を開く画面の案内（区の言葉と問い合わせ先にしたもの。雛形の同じ名前のファイルに置き換わる）
+        extra += tuple(q.relative_to(self.overlay).as_posix() for q in sorted(it.iterdir()) if q.is_file() and q.name not in (".DS_Store", "Thumbs.db", "desktop.ini")) if it.is_dir() else ()
+        for n in INTRO_FILES + extra:
             dst = self.texts.get("config_name", n) if n == "4dcitygml.json" else n     # 置くときの名前（試験では別の名前にできる）
             files = [f for f in files if f[0] != dst] + [(dst, self.overlay_file(n, "intro"))]
         head = self.main_head()

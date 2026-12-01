@@ -24,7 +24,7 @@ START = ("@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\nset \"K=%~dp0\"\r\n"
          "set PYTHONUTF8=1\r\nset PYTHONIOENCODING=utf-8\r\n"
          "\"%K%bin\\win-%A%\\python\\python.exe\" -X utf8 \"%K%go.py\" %*\r\n"
          "echo.\r\npause\r\n")
-GUIDE = "作業手順書.html"      # 手順書は projects/taito/docs のものを、一式に「手順書.html」として入れる
+GUIDE = "作業手順書.html"      # 手順書は docs/ のものを、一式に「手順書.html」として入れる
 
 
 
@@ -69,7 +69,7 @@ def main():
     shutil.copy(BASE / "releases.json", dst / "releases.json")
     shutil.copy(BASE / "forbidden.local.txt", dst / "forbidden.local.txt")
     shutil.copy(run / "expected.json", dst / "expected.json")
-    guide = BASE.parent / "docs" / GUIDE
+    guide = BASE / "docs" / GUIDE
     if not guide.exists():
         sys.exit(f"手順書（docs/{GUIDE}）がない")
     sys.path.insert(0, str(BASE / "tools"))

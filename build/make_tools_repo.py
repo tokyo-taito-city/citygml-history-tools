@@ -15,10 +15,11 @@ BASE = Path(__file__).resolve().parent.parent
 DST = BASE / "tools_repo"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from replay import forbidden  # noqa: E402
+import paths  # noqa: E402
 
 FORBIDDEN = forbidden()
 BUILD = ["split4.py", "stages.py", "kinds.py", "texts.py", "commentary.py", "aliases.json", "aux_tree.py", "replay.py", "go.py", "expected_dry.py", "retext.py",
-         "make_handoff.py", "make_tools_repo.py", "stages_all.sh", "commit_tree.sh", "fixed_all.sh"]
+         "make_handoff.py", "make_intro_patch.py", "make_tools_repo.py", "paths.py", "stages_all.sh", "commit_tree.sh", "fixed_all.sh"]
 PAIRS = {"pairs_2020_2022.csv": "2020-v2 → 2022", "pairs_2023_2024.csv": "2023 → 2024", "pairs_2024_2025.csv": "2024 → 2025"}
 COLS = ["old_gml_id", "new_gml_id", "old_buildingID", "new_buildingID", "method", "iou", "centroid_m"]
 
@@ -27,7 +28,7 @@ README = """# 台東区 建物3D都市モデル：履歴の道具
 [tokyo-taito-city/citygml](https://github.com/tokyo-taito-city/citygml)（台東区の建物の CityGML を共同で保守するリポジトリ）のためのスクリプトです。
 データのリポジトリにはスクリプトを置かない決まりのため、こちらに分けています。
 
-運営：台東区 建築都市部 都市計画課
+運営：台東区 都市づくり部 都市計画課
 
 ## 使う人向け（Python 3 の標準ライブラリと git だけで動きます）
 
@@ -92,9 +93,9 @@ def main():
         shutil.copy(BASE / "tools" / n, DST / "build" / n)
     shutil.copy(BASE / "releases.json", DST / "build" / "releases.json")
     shutil.copy(BASE / "template" / "LICENSE", DST / "LICENSE")
-    shutil.copy(BASE.parent / "tools" / "diff_years.py", DST / "pairs" / "diff_years.py")
+    shutil.copy(paths.PAIRS_SCRIPT, DST / "pairs" / "diff_years.py")
     for n in PAIRS:
-        with open(BASE.parent / "diff" / n, encoding="utf-8") as src, open(DST / "pairs" / n, "w", newline="", encoding="utf-8") as out:
+        with open(paths.PAIRS / n, encoding="utf-8") as src, open(DST / "pairs" / n, "w", newline="", encoding="utf-8") as out:
             w = csv.writer(out)
             w.writerow(COLS)
             for r in csv.DictReader(src):

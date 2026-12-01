@@ -28,11 +28,12 @@ from lxml import etree
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from merge3 import layout, split_appearance, split_top, tag_of  # noqa: E402
 import kinds as K  # noqa: E402
+import paths  # noqa: E402
 import texts as T  # noqa: E402
 
-BASE = Path(__file__).resolve().parent.parent          # projects/taito/official
+BASE = Path(__file__).resolve().parent.parent
 PREP = BASE / "prep"
-PAIRS = next((d for d in (BASE.parent / "diff", Path(__file__).resolve().parent.parent / "pairs") if d.is_dir()), BASE.parent / "diff")   # 建物の対応の表
+PAIRS = paths.PAIRS   # 建物の対応の表
 GML = "http://www.opengis.net/gml"
 XLINK = "{http://www.w3.org/1999/xlink}href"
 IGNORED = {"codeSpace", "schemaLocation"}
@@ -314,7 +315,7 @@ class Batch:
 
 class Builder:
     def __init__(self, old, new, dry=False):
-        self.dry, self.texts = dry, []       # dry：データは組み立てず、段階の題名・本文・件数だけを求める（文面の確認と、文面だけの差し替え用）
+        self.dry, self.texts, self.stats = dry, [], []       # stats：文面の組み立てに渡した引数（dry のときだけ作る。render_texts.py が使う）。dry：データは組み立てず、段階の題名・本文・件数だけを求める（文面の確認と、文面だけの差し替え用）
         self.old, self.new = old, new
         self.name = f"{old}_{new}"
         self.work = BASE / "build" / f"work_{self.name}"
@@ -409,10 +410,12 @@ class Builder:
             w.writerow(["buildingID", "gml_id_old", "gml_id_new", "file", "action"])
             w.writerows(rows)
 
-    def stage(self, slug, title, desc, rows, counts, group=None, kind=None):
+    def stage(self, slug, title, desc, rows, counts, group=None, kind=None, stat=None):
         if self.dry:
             self.n += 1
             self.texts.append({"number": self.n, "slug": slug, "title": title, "body": desc, "counts": counts, "group": group, "kind": kind, "rows": len(rows)})
+            if stat is not None:
+                self.stats.append({**stat, "number": self.n, "slug": slug, "counts": counts, "rows": len(rows)})
             print(f"{self.n:03d} {title}", flush=True)
             return
         self.n += 1
@@ -480,7 +483,8 @@ class Builder:
                 self.docs[b] = self.docs.pop(a)
                 self.docs[b].name = b
             ft, fb = T.fixed("filename", self.old, self.new, len(ren), detail=f"名称の末尾を「{next(iter(ren))[9:]}」から「{next(iter(self.nd))[9:]}」に変更します。")
-            self.stage("filename", ft, fb, [["", "", "", f"{a} → {b}", "名前の変更"] for a, b in sorted(ren.items())], {"ファイル": len(ren)})
+            self.stage("filename", ft, fb, [["", "", "", f"{a} → {b}", "名前の変更"] for a, b in sorted(ren.items())], {"ファイル": len(ren)},
+                       stat={"type": "fixed", "kind": "filename", "n": len(ren), "detail": f"名称の末尾を「{next(iter(ren))[9:]}」から「{next(iter(self.nd))[9:]}」に変更します。"})
 
         # ファイル冒頭
         rows = []
@@ -493,7 +497,7 @@ class Builder:
                 rows.append(["", "", "", d.name, "冒頭の置き換え"])
         if rows:
             ft, fb = T.fixed("head", self.old, self.new, len(rows))
-            self.stage("head", ft, fb, rows, {"ファイル": len(rows)})
+            self.stage("head", ft, fb, rows, {"ファイル": len(rows)}, stat={"type": "fixed", "kind": "head", "n": len(rows), "detail": ""})
 
         # 消滅
         rows = []
@@ -507,7 +511,7 @@ class Builder:
             rows.append([m.bid, g, "", d.name, "消滅"])
         if rows:
             ft, fb = T.fixed("removed", self.old, self.new, len(rows))
-            self.stage("removed", ft, fb, rows, {"建物": len(rows)})
+            self.stage("removed", ft, fb, rows, {"建物": len(rows)}, stat={"type": "fixed", "kind": "removed", "n": len(rows), "detail": ""})
 
         # gml:id
         rows = []
@@ -524,7 +528,7 @@ class Builder:
                 rows.append([m.bid, o, n, d.name, "gml:id の変更"])
         if rows:
             ft, fb = T.fixed("gml-id", self.old, self.new, len(rows))
-            self.stage("gml-id", ft, fb, rows, {"建物": len(rows)})
+            self.stage("gml-id", ft, fb, rows, {"建物": len(rows)}, stat={"type": "fixed", "kind": "gml-id", "n": len(rows), "detail": ""})
 
         # まとまりごと
         nsdm_d = {k: sorted(x[1][2] for x in v) for k, v in self.nsdm.items()}
@@ -584,7 +588,11 @@ class Builder:
                 title = T.title(k, code, label, breakdown)
                 shown = breakdown[:12] + ([("その他の組", sum(v for _, v in breakdown[12:]))] if len(breakdown) > 12 else [])
                 body = T.body(self.old, self.new, k, code, label, len(rows), shown, examples, trans.most_common(8), metrics, siblings)
-                self.stage(slugify(k, code), title, body, rows, {"建物": len(rows), **{f"内訳：{c}": v for c, v in breakdown}}, group=k, kind=code)
+                self.stage(slugify(k, code), title, body, rows, {"建物": len(rows), **{f"内訳：{c}": v for c, v in breakdown}}, group=k, kind=code,
+                           stat={"type": "body", "group": k, "kind": code, "label": label, "n": len(rows), "breakdown_full": [list(x) for x in breakdown],
+                                 "shown": [list(x) for x in shown], "examples": [[bid, list(ch)] for bid, ch in examples],
+                                 "trans": [list(x) for x in trans.most_common(8)], "metrics": {kk: list(vv) for kk, vv in metrics.items()},
+                                 "siblings": [list(x) for x in siblings]})
 
         # 新規
         rows = []
@@ -612,13 +620,14 @@ class Builder:
                 rows.append([nm.bid, "", nm.gml_id, d.name, "新規" if nm.building else "新規（建物以外の地物）"])
         if rows:
             ft, fb = T.fixed("added", self.old, self.new, len(rows))
-            self.stage("added", ft, fb, rows, dict(Counter(r[4] for r in rows)))
+            self.stage("added", ft, fb, rows, dict(Counter(r[4] for r in rows)), stat={"type": "fixed", "kind": "added", "n": len(rows), "detail": ""})
 
         # F の前の検査と F
         moved = sum(1 for o, n in self.pairs.items() if self.loc[o][0].name != self.nb[n][0].name)
         if self.dry:      # 検査は行わない（データを組み立てていないため）。差は、既にある段階の記録の値（0）を前提とする
             ftitle, fdesc = T.finish(self.old, self.new, 0, moved)
-            self.stage("F", ftitle, fdesc, [], {"F の前の検査の差": 0, "別のファイルへ移る建物": moved})
+            self.stage("F", ftitle, fdesc, [], {"F の前の検査の差": 0, "別のファイルへ移る建物": moved},
+                       stat={"type": "finish", "differences": 0, "moved": moved})
             return
         self.write()
         chk = self.check()
@@ -695,6 +704,8 @@ def main():
         b.run()
         out = BASE / "build" / f"texts_{old}_{new}.json"
         out.write_text(json.dumps(b.texts, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        st = BASE / "build" / f"stats_{old}_{new}.json"      # 文面の組み立てに渡した引数（render_texts.py が使う）
+        st.write_text(json.dumps(b.stats, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         print(f"{out}：{len(b.texts)} 段階")
     else:
         Builder(old, new).run()

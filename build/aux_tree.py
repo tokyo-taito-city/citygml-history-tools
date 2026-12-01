@@ -13,6 +13,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import paths
+
 BASE = Path(__file__).resolve().parent.parent
 PREP = BASE / "prep"
 DIRS = ("codelists", "metadata", "schemas", "specification")
@@ -22,7 +24,7 @@ def main():
     conf = json.loads((BASE / "releases.json").read_text(encoding="utf-8"))
     out = sorted((BASE / "build").glob("run_*"))[-1]
     for r in conf["releases"]:
-        z = sorted(BASE.parent.glob(f"*/{r['dataset']}.zip"))[0]
+        z = sorted(paths.OFFICIAL_DATA.glob(f"*/{r['dataset']}.zip"))[0]
         zf = zipfile.ZipFile(z)
         tmp = Path(tempfile.mkdtemp(prefix="aux-"))
         sums = {}
