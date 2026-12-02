@@ -88,30 +88,6 @@ def main():
         (kit / rel).parent.mkdir(parents=True, exist_ok=True)
         if src != kit / rel:
             shutil.copyfile(src, kit / rel)
-    # 手順書の試験の PR のリンク：導入の後の main の建物データ（最後のリリースの固定点と同じ）から、go.py と同じ方法で建物を選ぶ
-    import go as G
-    import html as _html
-    rel = json.loads((BASE / "releases.json").read_text(encoding="utf-8"))["releases"][-1]["fixed"]
-    t = G.test_target(BASE / "prep", f"refs/heads/fixed/{rel}", "udx/bldg")
-    cfg = json.loads((BASE / "city_overlay" / "4dcitygml.json").read_text(encoding="utf-8"))
-    if t is None:
-        sys.exit("試験の PR に使える建物が見つからない")
-    doc = kit / "導入と公開の手順書.html"
-    d = doc.read_text(encoding="utf-8")
-    if "__TEST_PR_URL__" not in d:
-        sys.exit("手順書に試験の PR のリンクの置き場所（__TEST_PR_URL__）がない")
-    import subprocess as _sp
-    raw = _sp.run(["git", "-C", str(BASE / "prep"), "show", f"refs/heads/fixed/{rel}:udx/bldg/{t[0]}"], capture_output=True, check=True).stdout
-    at = next(i for i, (x, y) in enumerate(zip(raw, t[3])) if x != y)      # 書き換える値の位置（手で行う場合の行番号）
-    line = raw[:at].count(b"\n") + 1
-    if f">{t[2]}</bldg:usage>".encode() not in raw.splitlines()[line - 1]:
-        sys.exit("手順書の試験用のブランチの行番号の計算が合わない")
-    for k, v in (("__TEST_PR_URL__", _html.escape(G.test_pr_url(cfg["repo"], texts, t[1], t[2]))), ("__TEST_FILE__", t[0]), ("__TEST_LINE__", str(line)),
-                 ("__TEST_ID__", t[1]), ("__TEST_OLD__", t[2])):
-        d = d.replace(k, v)
-    if "__TEST_" in d:
-        sys.exit("手順書に置き換えていない __TEST_ が残っている")
-    doc.write_text(d, encoding="utf-8")
     import make_handoff as H
     (kit / "start_tools.cmd").write_bytes(H.START.replace('go.py\" %*', 'go.py\" --tools-only %*').encode("ascii"))      # 道具のリポだけを設定する起動
     assert b"--tools-only" in (kit / "start_tools.cmd").read_bytes()

@@ -69,7 +69,7 @@ def ok(msg):
 def ask(prompt, expect=None):
     """expect を打ち込んだときだけ進む（Enter だけ・別の文字は中止）。"""
     say(f"\n{prompt}")
-    v = input("> ").strip()
+    v = read()
     if expect is not None and v != expect:
         say("中止しました（何も変更していません）。")
         sys.exit(0)
@@ -302,8 +302,8 @@ def repo_info(full):
     return (json.loads(out), "") if code == 0 else (None, err)
 
 
-def ensure_repo(full):
-    """リポを確かめる（無ければ空の非公開リポとして作る）。→ 空かどうか。"""
+def ensure_repo(full, allow_public=False):
+    """リポを確かめる（無ければ空の非公開リポとして作る）。→ 空かどうか。allow_public：公開済みでもよい（道具のリポの更新）。"""
     v, err = repo_info(full)
     if v is None:
         code, _, e2 = sh("gh", "repo", "create", full, "--private")
@@ -319,7 +319,7 @@ def ensure_repo(full):
         ok(f"{full} を作りました（非公開・空）")
     if v["nameWithOwner"].lower() != full.lower():
         stop(f"リポの名前が違います：{v['nameWithOwner']}")
-    if not v["isPrivate"]:
+    if not v["isPrivate"] and not allow_public:
         stop(f"{full} は非公開ではありません（{v['visibility']}）。積み上げは非公開のリポで行います。")
     if v["viewerPermission"] != "ADMIN":
         stop(f"{full} の管理者の権限がありません（{v['viewerPermission']}）。")
@@ -372,6 +372,24 @@ def verify_resume(clone, exp):
         if tree != step["tree"]:
             stop(f"リポの main が予行の記録と違います（{step['title']}）。このリポには積めません。")
     return len(commits)
+
+
+def intro_done(clone, exp):
+    """公開済みのリポで、main の先頭が正解表のとおり（導入まで）か。運用が始まって後にコミットが足されていてもよい。"""
+    code, ls, err = sh("git", "-C", str(clone), "ls-remote", "origin", "refs/heads/main")
+    if code:
+        stop(f"リポに接続できません。しばらくしてから、もう一度起動してください：{err[:160]}")
+    if not ls or sh("git", "-C", str(clone), "fetch", "-q", "origin", "main")[0]:
+        stop("main を取得できません。しばらくしてから、もう一度起動してください。")
+    _, out, _ = sh("git", "-C", str(clone), "rev-list", "--first-parent", "--reverse", "refs/remotes/origin/main")
+    commits = out.split()
+    if len(commits) < len(exp["steps"]):
+        return False
+    for c, step in zip(commits, exp["steps"]):
+        _, tree, _ = sh("git", "-C", str(clone), "rev-parse", f"{c}^{{tree}}")
+        if tree != step["tree"]:
+            stop(f"リポの main が予行の記録と違います（{step['title']}）。準備の担当に連絡してください。")
+    return True
 
 
 def template_dir(kit):
@@ -533,17 +551,18 @@ def test_pr_url(full, texts, building, old):
     return f"https://github.com/{full}/compare/main...{t['branch']}?quick_pull=1&title={quote(t['title'])}&body={quote(body)}"
 
 
-def push_test_branch(full, cfg, texts):
+def push_test_branch(full, cfg, texts, avoid=None):
     """試験用のブランチ（建物 1 棟の用途を、コードリストにない値にしたコミット 1 つ）を置く。公開の後に、人がリンクから PR を作るだけで試験できるように。"""
     branch, data = texts["test_pr"]["branch"], cfg["data_dirs"][0]
     clone = WORK / "citygml"
     if sh("git", "-C", str(clone), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]:
-        stop("試験用のブランチを作るために main を取得できません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        stop("試験用のブランチを作るために main を取得できません。")
     t = test_target(clone, "refs/remotes/origin/main", f"{data}/udx/bldg")
     if t is None:
-        stop("試験に使える建物（用途と建物 ID を持つもの）が見つかりません。準備の担当に連絡してください。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        stop("試験に使える建物（用途と建物 ID を持つもの）が見つかりません。準備の担当に連絡してください。")
     name, bid, old, new = t
     url = test_pr_url(full, texts, bid, old)
+    (WORK / "試験の建物.json").write_text(json.dumps({"building": bid, "old": old}, ensure_ascii=False) + "\n", encoding="utf-8")
     _, remote, _ = sh("git", "-C", str(clone), "ls-remote", "origin", f"refs/heads/{branch}")
     if remote:
         ok(f"試験用のブランチ {branch} は済み")
@@ -557,23 +576,27 @@ def push_test_branch(full, cfg, texts):
     run("update-index", "--cacheinfo", f"100644,{blob},{data}/udx/bldg/{name}")
     tree = run("write-tree")
     idx.unlink(missing_ok=True)
-    c = run("commit-tree", tree, "-p", "refs/remotes/origin/main", "-m", f"{texts['test_pr']['title']}\n\nBuilding: {bid}")
+    msg = f"{texts['test_pr']['title']}\n\nBuilding: {bid}"
+    c = run("commit-tree", tree, "-p", "refs/remotes/origin/main", "-m", msg)
+    if c == avoid:      # 作り直し：前と同じコミットにならないよう、作成の時刻を 1 秒ずらす（前の判定を拾わないため）
+        env["GIT_COMMITTER_DATE"] = env["GIT_AUTHOR_DATE"] = f"{int(time.time()) + 1} +0900"
+        c = run("commit-tree", tree, "-p", "refs/remotes/origin/main", "-m", msg)
     if sh("git", "-C", str(clone), "push", "-q", "origin", f"{c}:refs/heads/{branch}")[0]:
-        stop(f"試験用のブランチ {branch} を置けません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        stop(f"試験用のブランチ {branch} を置けません。")
     ok(f"試験用のブランチ {branch} を置いた（建物 {bid} の用途 {old} → 9999）")
     return url
 
 def prepublic(full, cfg, texts, exp):
     """公開の前にできる設定（リポの設定・ラベル・変数）を行い、確かめられることを点検する。済んでいる設定は変えない（何度走らせてもよい）。
-    公開への切り替え、Actions の有効化、ブランチの規則、試験は行わない（手順書の D・E。人が画面で行う）。"""
+    公開への切り替えと公開の直後の設定は publish（v8）、試験は run_test_pr が行う。"""
     say("\n6. 公開の前の設定と点検")
     owner = full.split("/")[0]
     v, err = gh_json(f"repos/{full}")
     if v is None:
-        stop(f"リポの設定を読めません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        stop(f"リポの設定を読めません：{err[:200]}")
     if v.get("visibility") != "private":
-        stop(f"{full} は既に非公開ではありません（{v.get('visibility')}）。公開の前の設定は、非公開の間に行うものです。手順書の D から進めてください。")
-    # (1) リポの設定（手順書 A の③）。1項目ずつ試し、非公開の間に設定できない項目は止まらずに「公開の後に設定する項目」に回す
+        stop(f"{full} は既に非公開ではありません（{v.get('visibility')}）。公開の前の設定は、非公開の間に行うものです。もう一度起動すると、公開の後の設定から続けます。")
+    # (1) リポの設定（v8 の場面 5）。1項目ずつ試し、非公開の間に設定できない項目は止まらずに「公開の後に設定する項目」に回す
     deferred = []      # (設定の名前, 理由)
     done_now = []
     for k, want in REPO_SETTINGS.items():
@@ -591,16 +614,16 @@ def prepublic(full, cfg, texts, exp):
             done_now.append(k)
     ok("リポの設定：" + ("済み" if not done_now else f"{len(done_now)} 項目を設定した") +
        (f"（公開の後に設定する項目 {len(deferred)}：{'、'.join(k for k, _ in deferred)}）" if deferred else ""))
-    # (2) ラベル（手順書 C-3）
+    # (2) ラベル
     made = []
     for name, color, desc in LABELS:
         if sh("gh", "api", f"repos/{full}/labels/{name}")[0]:
             code, _, err = sh("gh", "api", "-X", "POST", f"repos/{full}/labels", "-f", f"name={name}", "-f", f"color={color}", "-f", f"description={desc}")
             if code:
-                stop(f"ラベル {name} を作れません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+                stop(f"ラベル {name} を作れません：{err[:200]}")
             made.append(name)
     ok(f"ラベル（{'、'.join(n for n, _, _ in LABELS)}）" + ("を作った：" + "、".join(made) if made else "は済み"))
-    # (3) 変数（手順書 D-3。非公開の間に作れる）
+    # (3) 変数（非公開の間に作れる）
     for name, value in VARIABLES.items():
         cur, _ = gh_json(f"repos/{full}/actions/variables/{name}")
         if cur is None:
@@ -617,11 +640,11 @@ def prepublic(full, cfg, texts, exp):
     if gh_json(f"repos/{full}/actions/variables/CITYGML_CI")[0] is not None:
         stop("変数 CITYGML_CI があります。自動検査が止まるので、Settings → Secrets and variables → Actions → Variables で消してから、もう一度起動してください。")
 
-    # (4) Organization のプロフィールと、確認を求めるチーム（手順書 C。admin:org の権限で行う）
+    # (4) Organization のプロフィールと、確認を求めるチーム（admin:org の権限で行う）
     prof = texts["org_profile"]
     org, _ = gh_json(f"orgs/{owner}")
     if org is None:
-        stop(f"Organization {owner} の設定を読めません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        stop(f"Organization {owner} の設定を読めません。")
     diff = {k: v for k, v in prof.items() if org.get(k) != v}
     if diff:
         args = []
@@ -629,7 +652,7 @@ def prepublic(full, cfg, texts, exp):
             args += ["-f", f"{k}={v}"]
         code, _, err = sh("gh", "api", "-X", "PATCH", f"orgs/{owner}", *args)
         if code:
-            stop(f"Organization のプロフィールを設定できません（Owner であること、ログインの権限 admin:org を確かめてください）：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+            stop(f"Organization のプロフィールを設定できません（Owner であること、ログインの権限 admin:org を確かめてください）：{err[:200]}")
         ok("Organization のプロフィール（表示名・説明・場所）を設定した")
     else:
         ok("Organization のプロフィールは済み")
@@ -638,25 +661,25 @@ def prepublic(full, cfg, texts, exp):
         code, _, err = sh("gh", "api", "-X", "POST", f"orgs/{owner}/teams", "-f", "name=maintainers", "-f", "privacy=closed",
                           "-f", "description=台東区の建物3D都市モデルの確認を担当するチーム")
         if code:
-            stop(f"チーム maintainers を作れません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+            stop(f"チーム maintainers を作れません：{err[:200]}")
         ok("チーム maintainers を作った（Visible）")
     elif team.get("privacy") != "closed":
         if sh("gh", "api", "-X", "PATCH", f"orgs/{owner}/teams/maintainers", "-f", "privacy=closed")[0]:
-            stop("チーム maintainers を Visible にできません。\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+            stop("チーム maintainers を Visible にできません。")
         ok("チーム maintainers を Visible にした")
     perm, _ = gh_json(f"orgs/{owner}/teams/maintainers/repos/{full}", "-H", "Accept: application/vnd.github.v3.repository+json")
     if not (perm or {}).get("permissions", {}).get("push"):
         code, _, err = sh("gh", "api", "-X", "PUT", f"orgs/{owner}/teams/maintainers/repos/{full}", "-f", "permission=push")
         if code:
-            stop(f"チーム maintainers に {full} の Write の権限を与えられません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+            stop(f"チーム maintainers に {full} の Write の権限を与えられません：{err[:200]}")
         ok(f"チーム maintainers に {full} の Write の権限を与えた")
     else:
         ok("チーム maintainers の権限は済み")
-    # (5) 試験用のブランチ（手順書 E。公開の後に、人がリンクから PR を作る）
+    # (5) 試験用のブランチ（公開の後に、run_test_pr が PR を作る）
     url = push_test_branch(full, cfg, texts)
     (WORK / "試験のPRを作るリンク.txt").write_text(url + "\n", encoding="utf-8")
 
-    # (6) 点検（手順書 B・C。直すのは人。ここでは止めずに一覧にする）
+    # (6) 点検（記録のための一覧。人の設定はこのあと people_settings が画面を開いて案内する）
     rows, todo = [], []
 
     def row(good, text, fix=None):
@@ -677,30 +700,29 @@ def prepublic(full, cfg, texts, exp):
     row(all((org or {}).get(k) == v for k, v in prof.items()), "Organization のプロフィール（表示名・説明・場所）")
     tfa = (org or {}).get("two_factor_requirement_enabled")
     row(tfa is True, "Organization：2要素認証が必須" if tfa is not None else "Organization：2要素認証が必須か（読めませんでした）",
-        "Organization の Settings → Authentication security で、2要素認証を必須にする（手順書 C-1）")
+        "Organization の Settings → Authentication security で、2要素認証を必須にする（このあと案内します）")
     mdi = (org or {}).get("members_can_delete_issues")
     row(mdi is True, "Organization：管理者が Issue を消せる" + ("" if mdi is not None else "か（読めませんでした）"),
-        "Organization の Member privileges で「Allow repository administrators to delete issues」を有効にする（手順書 C）")
+        "Organization の Member privileges で「Allow repository administrators to delete issues」を有効にする（このあと案内します）")
     team, _ = gh_json(f"orgs/{owner}/teams/maintainers")
     if team is None:
-        row(False, "チーム maintainers がありません", "チーム maintainers を作り、citygml に Write の権限を与える（手順書 C-1）")
+        row(False, "チーム maintainers がありません", "チーム maintainers を作り、citygml に Write の権限を与える（このあと案内します）")
     else:
-        row(team.get("privacy") == "closed", "チーム maintainers が Visible", "チーム maintainers を Visible にする（手順書 C-1）")
+        row(team.get("privacy") == "closed", "チーム maintainers が Visible", "チーム maintainers を Visible にする（このあと案内します）")
         perm, _ = gh_json(f"orgs/{owner}/teams/maintainers/repos/{full}", "-H", "Accept: application/vnd.github.v3.repository+json")
         p = (perm or {}).get("permissions", {})
-        row(bool(p.get("push")), "チーム maintainers が citygml に Write 以上", "チーム maintainers に citygml の Write の権限を与える（手順書 C-1）")
+        row(bool(p.get("push")), "チーム maintainers が citygml に Write 以上", "チーム maintainers に citygml の Write の権限を与える（このあと案内します）")
     collab, _ = gh_json(f"repos/{full}/collaborators?permission=push&per_page=100")
     n = len(collab or [])
-    row(n >= 2, f"書き込める人 {n} 人（2 人以上）", "書き込める人を 2 人以上にする（提案者本人の OK は数えないため。手順書 C-1）")
-    rows.append("確認  README の表示は、画面で読んで確かめてください（手順書 B）")
+    row(n >= 2, f"書き込める人 {n} 人（2 人以上）", "書き込める人を 2 人以上にする（提案者本人の OK は数えないため。このあと案内します）")
     for k, why in deferred:
-        rows.append(f"公開後 {SETTING_UI[k]}（{why}。手順書 D-1b で設定）")
+        rows.append(f"公開後 {SETTING_UI[k]}（{why}。公開の直後にスクリプトが設定）")
     (WORK / "公開後に設定する項目.txt").write_text("".join(f"{SETTING_UI[k]}\n" for k, _ in deferred), encoding="utf-8")
     text = "公開の前の点検（" + time.strftime("%Y-%m-%d %H:%M") + "）\n" + "\n".join("  " + r for r in rows)
     if todo:
         text += "\n\n公開の前に、人が行うこと：\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(todo, 1))
     if deferred:
-        text += "\n\n公開した直後に、人が行うこと（手順書 D-1b）：\n" + "\n".join(f"  ・{SETTING_UI[k]}" for k, _ in deferred)
+        text += "\n\n公開の直後に、スクリプトが設定する項目：\n" + "\n".join(f"  ・{SETTING_UI[k]}" for k, _ in deferred)
     say("\n" + text)
     (WORK / "公開前の点検.txt").write_text(text + "\n", encoding="utf-8")
     return todo
@@ -739,8 +761,8 @@ def push_tools(full, login, uid, bad):
         if p.is_file() and p.suffix in (".py", ".sh", ".json", ".md", ".cmd", ""):
             for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
                 if bad.search(line) and "GENERIC = [" not in line and "帰属行" not in line:
-                    stop(f"道具のリポの中身に想定外の文字列：{p.name}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
-    empty = ensure_repo(full)
+                    stop(f"道具のリポの中身に想定外の文字列：{p.name}")
+    empty = ensure_repo(full, allow_public=True)
     clone = WORK / "tools-push"
     if clone.exists():
         shutil.rmtree(clone, onerror=_rm_ro)
@@ -772,7 +794,7 @@ def push_tools(full, login, uid, bad):
     ok(f"{full} を更新した（コミットを1つ追加）")
 
 
-def check_public(full, tools, cfg, texts):
+def check_public(full, tools, cfg, texts, left=()):
     """公開の後の確かめ（start_check.cmd・go.py --check）。設定は何も変えない（読み取るだけ）。結果を「結果_公開後.txt」に書く。"""
     say("\n公開の後の確かめ（何も変えません。読み取るだけです）")
     owner = full.split("/")[0]
@@ -785,22 +807,233 @@ def check_public(full, tools, cfg, texts):
 
     for name in (full, tools):
         v, _ = gh_json(f"repos/{name}")
-        row((v or {}).get("visibility") == "public", f"{name} が公開", f"{name} を公開に切り替える（手順書 D-1）")
+        row((v or {}).get("visibility") == "public", f"{name} が公開", "もう一度起動する（公開の手順から続けます）")
     v, _ = gh_json(f"repos/{full}")
     off = [k for k, want in REPO_SETTINGS.items() if (v or {}).get(k) != want]
     row(not off, "リポの設定（Issues、プルリクエストの作成は共同作業者だけ、マージの方法、自動マージ、ブランチの更新の提案は無効、マージ後にブランチを消す）")
     for k in off:
-        todo.append(f"{SETTING_UI[k]}（手順書 D-1b）")
+        todo.append(f"{SETTING_UI[k]}（もう一度起動すると設定します）")
     ap, _ = gh_json(f"repos/{full}/actions/permissions")
-    row(bool((ap or {}).get("enabled")), "Actions が有効", "Actions を有効にする（手順書 D-2）")
+    row(bool((ap or {}).get("enabled")), "Actions が有効", "もう一度起動する（Actions を有効にします）")
     fk, _ = gh_json(f"repos/{full}/actions/permissions/fork-pr-contributor-approval")
     if fk is None:
-        rows.append("確認  外部の人のフォークからの PR の承認の設定は、画面で確かめてください（手順書 D-2）")
+        rows.append("確認  外部の人のフォークからの PR の承認の設定は、読み取れませんでした（Settings → Actions → General で確かめられます）")
     else:
-        row(fk.get("approval_policy") == "all_external_contributors", "外部の人のフォークからの PR は、すべて承認が要る", "手順書 D-2 の承認の設定をする")
+        row(fk.get("approval_policy") == "all_external_contributors", "外部の人のフォークからの PR は、すべて承認が要る", "もう一度起動する（承認の設定をします）")
     var, _ = gh_json(f"repos/{full}/actions/variables/CITYGML_STRICT_GATE")
-    row((var or {}).get("value") == "1", "変数 CITYGML_STRICT_GATE=1", f"{SETTING_UI['var:CITYGML_STRICT_GATE']}（手順書 D-1b）")
+    row((var or {}).get("value") == "1", "変数 CITYGML_STRICT_GATE=1", "もう一度起動する（変数を設定します）")
     row(gh_json(f"repos/{full}/actions/variables/CITYGML_CI")[0] is None, "変数 CITYGML_CI がない", "変数 CITYGML_CI を消す")
+    good = rules_ok(full)
+    row(good, "main のブランチの規則（削除・強制 push の禁止、PR が必須、承認 0、Code Owners なし、会話の解決、必須の検査 analyze・ci-report（GitHub Actions）、最新化は求めない）",
+        "すぐにもう一度起動する（ブランチの規則を作ります）")
+    # 試験の PR
+    branch = texts["test_pr"]["branch"]
+    prs, _ = gh_json(f"repos/{full}/pulls?state=all&head={owner}:{branch}")
+    numfile = WORK / "試験のPR番号.txt"      # 閉じてブランチを消した後は、ブランチ名では見つからないことがあるので、番号を控えておく
+    if prs:
+        if not numfile.exists():      # 控えが無いときだけ（控えは、最後に作った試験の PR を指す）
+            numfile.write_text(str(max(x.get("number", 0) for x in prs)) + "\n", encoding="utf-8")
+    elif numfile.exists():
+        one, _ = gh_json(f"repos/{full}/pulls/{numfile.read_text(encoding='utf-8').strip()}")
+        prs = [one] if one else []
+    link = (WORK / "試験のPRを作るリンク.txt").read_text(encoding="utf-8").strip() if (WORK / "試験のPRを作るリンク.txt").exists() else ""
+    if not prs:
+        row(False, "試験の PR がまだありません", "もう一度起動する（試験の PR を作って確かめます）")
+    else:
+        saved = numfile.read_text(encoding="utf-8").strip() if numfile.exists() else ""
+        mine = [x for x in prs if str(x.get("number")) == saved]      # 控えた番号（最後に作った試験の PR）を最優先、無ければいちばん新しいもの
+        p = mine[0] if mine else max(prs, key=lambda x: x.get("number", 0))
+        d, _ = gh_json(f"repos/{full}/pulls/{p['number']}")
+        cr, _ = gh_json(f"repos/{full}/commits/{p['head']['sha']}/check-runs?check_name=analyze")
+        an = [c for c in (cr or {}).get("check_runs", []) if c.get("name") == "analyze"]
+        concl = an[0].get("conclusion") if an else None
+        rows.append(f"記録  試験の PR：{p['html_url']}")
+        if an:
+            rows.append(f"記録  analyze の実行：{an[0].get('html_url')}")
+        if concl is None:
+            row(False, "試験の PR の analyze がまだ終わっていません", "数分待ってから、もう一度起動する")
+        else:
+            row(concl == "failure", f"試験の PR の analyze が不合格（{concl}）",
+                "不正な値なのに analyze が不合格になりません。運用を始めず、準備の担当に連絡してください")
+            if p["state"] == "open":
+                row((d or {}).get("mergeable_state") == "blocked", f"試験の PR はマージできない（{(d or {}).get('mergeable_state')}）",
+                    "検査が不合格なのにマージできる状態です。運用を始めず、準備の担当に連絡してください")
+                todo.append("もう一度起動する（試験の PR を閉じ、ブランチを消します）")
+            else:
+                row(not p.get("merged_at"), "試験の PR は、マージせずに閉じてある", "試験の PR がマージされています。準備の担当に連絡してください")
+                br = sh("gh", "api", f"repos/{full}/branches/{branch}")[0] == 0
+                if br:
+                    todo.append("もう一度起動する（試験用のブランチを消します）")
+    org, _ = gh_json(f"orgs/{owner}")
+    row(all((org or {}).get(k) == v for k, v in texts["org_profile"].items()), "Organization のプロフィール", "もう一度起動する（プロフィールを入れます）")
+    row((org or {}).get("two_factor_requirement_enabled") is True, "Organization：2要素認証が必須", None if left else "もう一度起動する（2要素認証の画面を開きます）")
+    row((org or {}).get("members_can_delete_issues") is True, "Organization：管理者が Issue を消せる", None if left else "もう一度起動する（Issue の削除の許可の画面を開きます）")
+    text = f"公開の後の確かめ（{time.strftime('%Y-%m-%d %H:%M')}）\n" + "\n".join("  " + r for r in rows)
+    if link and not prs:
+        text += f"\n\n試験の PR を作るリンク：\n  {link}"
+    text += ("\n\n人が行うこと：\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(todo, 1))) if todo else ("\n\nすべて済んでいます。このファイルを準備の担当に渡してください。" if not left else
+                                                                                      "\n\n公開と運用の開始に必要なことは済んでいます。このファイルを準備の担当に渡してください。")
+    if left:
+        text += "\n\n設定残（後でもう一度起動すると、ここから設定できます）：\n" + "\n".join(f"  ・{x}" for x in left)
+    say("\n" + text)
+    out = WORK / "結果_公開後.txt"
+    out.write_text(text + "\n", encoding="utf-8")
+    say(f"\n記録：{out}")
+
+
+# ---- 対話（v8：ターミナルだけで、公開と運用の開始まで進める。設計 docs/設計_v8_ターミナル対話.md）----
+
+POLL = 20                 # 試験の判定を待つ間隔（秒）
+WAIT_LIMIT = 30 * 60      # 試験の判定を待つ上限（秒）
+
+
+def read(prompt="> "):
+    return input(prompt).strip()
+
+
+def open_url(url):
+    try:
+        import webbrowser
+        return webbrowser.open(url)
+    except Exception:
+        return False
+
+
+def quit_here():
+    say("\n中断しました。もう一度起動すると、ここから続けます。")
+    autostart(False)
+    sys.exit(0)
+
+
+def human_step(title, lines, url, verify, optional=False):
+    """人に GitHub の画面で操作してもらう。Enter で画面を開き、済んだら Enter で確かめる。→ 済めば True、後回しなら False。"""
+    good, _ = verify()
+    if good:
+        ok(f"{title}：済み")
+        return True
+    say(f"\n{title}")
+    for line in lines:
+        say("  " + line)
+    say(f"  {url}")
+    opened = False
+    while True:
+        say("  " + ("Enter：画面を開く" if not opened else "済んだら Enter：確かめる") + ("、s：後回し" if optional else "") + "、q：中断")
+        v = read().lower()
+        if v == "q":
+            quit_here()
+        if v == "s" and optional:
+            say("  後回しにしました（公開の後でも設定できます）。")
+            return False
+        if not opened:
+            if not open_url(url):
+                say("  ブラウザを開けませんでした。上の URL を開いてください。")
+            opened = True
+            continue
+        good, why = verify()
+        if good:
+            ok(f"{title}：確かめました")
+            return True
+        say(f"  まだ確かめられません：{why}")
+
+
+def _org_flag(owner, key, why):
+    org, _ = gh_json(f"orgs/{owner}")
+    return (org or {}).get(key) is True, why
+
+
+def site_url(owner, again=False):
+    """プロフィールの URL（区の公式サイトのページ）。→ 済めば True、後回しなら False。"""
+    org, _ = gh_json(f"orgs/{owner}")
+    if (org or {}).get("blog"):
+        ok("プロフィールの URL：済み")
+        return True
+    say(("\n" if not again else "\n（もう一度）") + "区の公式サイトで、このリポジトリを案内するページの URL があれば入力してください（後回しは Enter、中断は q）。")
+    while True:
+        v = read()
+        if v.lower() == "q":
+            quit_here()
+        if not v:
+            say("  後回しにしました。")
+            return False
+        if not re.match(r"https?://\S+$", v):
+            say("  URL ではないようです（https:// で始まるもの）。もう一度入力してください（後回しは Enter）。")
+            continue
+        code, _, err = sh("gh", "api", "-X", "PATCH", f"orgs/{owner}", "-f", f"blog={v}")
+        if code or (gh_json(f"orgs/{owner}")[0] or {}).get("blog") != v:
+            say(f"  入れられませんでした（後回しにします）：{err[:120]}")
+            return False
+        ok("プロフィールの URL を入れました")
+        return True
+
+
+def item_two_factor(owner):
+    return human_step("2要素認証", ["Organization の全員に、2要素認証を必須にします。",
+                                     "「Require two-factor authentication」にチェックを入れて保存してください。"],
+                      f"https://github.com/organizations/{owner}/settings/security",
+                      lambda: _org_flag(owner, "two_factor_requirement_enabled", "まだ必須になっていません"), optional=True)
+
+
+def item_delete_issues(owner):
+    return human_step("Issue の削除の許可", ["悪意のある提案を消せるようにします。",
+                                             "「Allow repository administrators to delete issues」にチェックを入れて保存してください。"],
+                      f"https://github.com/organizations/{owner}/settings/member_privileges",
+                      lambda: _org_flag(owner, "members_can_delete_issues", "まだ有効になっていません"), optional=True)
+
+
+def item_second_person(full, owner):
+    """書き込める人を 2 人以上に（2 人目は名前を聞いて招待）。招待済み（承認待ち）も済みとして扱う。→ 済めば True。"""
+    collab, _ = gh_json(f"repos/{full}/collaborators?permission=push&per_page=100")
+    if len(collab or []) >= 2:
+        ok("書き込める人：2 人以上（済み）")
+        return True
+    inv, _ = gh_json(f"orgs/{owner}/teams/maintainers/invitations")
+    if inv:
+        ok("2 人目の担当者：招待済み（承認待ち：" + "、".join(i.get("login") or "?" for i in inv) + "）")
+        return True
+    say("\n2 人目の担当者")
+    say("  提案者本人の OK は数えないため、書き込める人を 2 人以上にします。")
+    say("  2 人目の担当者の GitHub のユーザー名を入力してください（後回しは Enter、中断は q）。招待はスクリプトが送ります。")
+    while True:
+        u = read()
+        if u.lower() == "q":
+            quit_here()
+        if not u:
+            say("  後回しにしました。")
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", u) or gh_json(f"users/{u}")[0] is None:
+            say("  そのユーザー名は見つかりません。もう一度入力してください（後回しは Enter）。")
+            continue
+        code, _, err = sh("gh", "api", "-X", "PUT", f"orgs/{owner}/teams/maintainers/memberships/{u}", "-f", "role=member")
+        if code:
+            say(f"  招待を送れませんでした（後回しにします）：{err[:120]}")
+            return False
+        ok(f"{u} さんを maintainers に招待しました。GitHub から届くメールで、本人が承認してください。")
+        return True
+
+
+def readme_optional(full):
+    say(f"\nREADME の確認（任意）  Enter：ブラウザで開く、s：見ない、q：中断\n  https://github.com/{full}")
+    v = read().lower()
+    if v == "q":
+        quit_here()
+    if v != "s":
+        open_url(f"https://github.com/{full}")
+        say("  開きました。読みながら先へ進めて構いません。")
+
+
+def decide_public(full, tools, pending):
+    say("\n公開")
+    say("  公開の前の設定は済みました。" + ("" if not pending else "まだのもの（公開の後でも設定できます）：" + "、".join(pending)))
+    say(f"  このあと、{full} を公開し、続けて規則・自動マージ・Actions を設定し、{tools} も公開します（数分）。")
+    say(f"  公開してよければ、データのリポの名前（{full}）を入力してください（中断は q）。")
+    if read() != full:
+        say("  公開しませんでした（公開の前の設定は、そのままです）。もう一度起動すると、ここから続けます。")
+        autostart(False)
+        sys.exit(0)
+
+
+def rules_ok(full):
+    """main のブランチの規則が、ruleset_main.json のとおりか（rules/branches/main を読む）。"""
     rules, _ = gh_json(f"repos/{full}/rules/branches/main")
     by = {}
     for r in rules or []:
@@ -808,58 +1041,275 @@ def check_public(full, tools, cfg, texts):
     pr = (by.get("pull_request") or [{}])[0]
     checks = {(c.get("context"), c.get("integration_id")) for p in by.get("required_status_checks", []) for c in p.get("required_status_checks", [])}
     strict = any(p.get("strict_required_status_checks_policy") for p in by.get("required_status_checks", []))
-    good = ("deletion" in by and "non_fast_forward" in by and "pull_request" in by and pr.get("required_approving_review_count") == 0
-            and not pr.get("require_code_owner_review") and pr.get("required_review_thread_resolution")
+    return ("deletion" in by and "non_fast_forward" in by and "pull_request" in by and pr.get("required_approving_review_count") == 0
+            and not pr.get("require_code_owner_review") and bool(pr.get("required_review_thread_resolution"))
             and {("analyze", TEST_ID), ("ci-report", TEST_ID)} <= checks and not strict)
-    row(good, "main のブランチの規則（削除・強制 push の禁止、PR が必須、承認 0、Code Owners なし、会話の解決、必須の検査 analyze・ci-report（GitHub Actions）、最新化は求めない）",
-        "ブランチの規則を、一式の ruleset_main.json の読み込みで作る（手順書 D-3。読み込めない場合は、同じ節の「手で設定する場合」の手順で作る）")
-    # 試験の PR（手順書 E）
-    branch = texts["test_pr"]["branch"]
-    prs, _ = gh_json(f"repos/{full}/pulls?state=all&head={owner}:{branch}")
-    numfile = WORK / "試験のPR番号.txt"      # 閉じてブランチを消した後は、ブランチ名では見つからないことがあるので、番号を控えておく
-    if prs:
-        numfile.write_text(str(prs[0]["number"]) + "\n", encoding="utf-8")
-    elif numfile.exists():
-        one, _ = gh_json(f"repos/{full}/pulls/{numfile.read_text(encoding='utf-8').strip()}")
-        prs = [one] if one else []
-    link = (WORK / "試験のPRを作るリンク.txt").read_text(encoding="utf-8").strip() if (WORK / "試験のPRを作るリンク.txt").exists() else ""
-    if not prs:
-        row(False, "試験の PR がまだありません", "手順書 E のリンクから試験の PR を作り、数分待ってから、もう一度確かめる")
+
+
+def ensure_ruleset(full):
+    if rules_ok(full):
+        ok("ブランチの規則：済み")
+        return
+    body = HERE / "ruleset_main.json"
+    if not body.is_file():
+        stop("一式に ruleset_main.json がありません。差し替えの zip を、もう一度上書きしてください。")
+    existing = [r for r in (gh_json(f"repos/{full}/rulesets")[0] or []) if r.get("name") == "main"]
+    if existing:
+        code, _, err = sh("gh", "api", "-X", "PUT", f"repos/{full}/rulesets/{existing[0]['id']}", "--input", str(body))
     else:
-        p = prs[0]
-        d, _ = gh_json(f"repos/{full}/pulls/{p['number']}")
-        cr, _ = gh_json(f"repos/{full}/commits/{p['head']['sha']}/check-runs")
-        an = [c for c in (cr or {}).get("check_runs", []) if c.get("name") == "analyze"]
-        concl = an[0].get("conclusion") if an else None
-        rows.append(f"記録  試験の PR：{p['html_url']}")
-        if an:
-            rows.append(f"記録  analyze の実行：{an[0].get('html_url')}")
-        if concl is None:
-            row(False, "試験の PR の analyze がまだ終わっていません", "数分待ってから、もう一度確かめる")
-        else:
-            row(concl == "failure", f"試験の PR の analyze が不合格（{concl}）",
-                "不正な値なのに analyze が不合格になりません。運用を始めず、準備の担当に連絡してください")
-            if p["state"] == "open":
-                row((d or {}).get("mergeable_state") == "blocked", f"試験の PR はマージできない（{(d or {}).get('mergeable_state')}）",
-                    "検査が不合格なのにマージできる状態です。運用を始めず、準備の担当に連絡してください")
-                todo.append("試験の PR を、マージせずに閉じ（Close pull request）、ブランチを消す（Delete branch）")
-            else:
-                row(not p.get("merged_at"), "試験の PR は、マージせずに閉じてある", "試験の PR がマージされています。準備の担当に連絡してください")
-                br = sh("gh", "api", f"repos/{full}/branches/{branch}")[0] == 0
-                if br:
-                    todo.append(f"試験用のブランチ {branch} を消す（閉じた PR の画面の Delete branch）")
+        code, _, err = sh("gh", "api", "-X", "POST", f"repos/{full}/rulesets", "--input", str(body))
+    if code or not rules_ok(full):
+        stop(f"ブランチの規則を作れませんでした。すぐにもう一度起動してください（規則から続けます）。{err[:160]}")
+    ok("ブランチの規則を作りました（main：PR が必須、検査 analyze・ci-report）")
+
+
+def publish(full, tools, texts):
+    """公開と、公開の直後の設定。規則を最初に作る（公開から規則ができるまでの無防備な時間を最短にする）。"""
+    say("\n公開と、公開の直後の設定")
+    v, _ = gh_json(f"repos/{full}")
+    if (v or {}).get("visibility") != "public":
+        code, _, err = sh("gh", "api", "-X", "PATCH", f"repos/{full}", "-f", "visibility=public")
+        if code or (gh_json(f"repos/{full}")[0] or {}).get("visibility") != "public":
+            stop(f"{full} を公開できませんでした：{err[:160]}")
+        ok(f"{full} を公開しました")
+    ensure_ruleset(full)
+    owner = full.split("/")[0]
+    prof = texts["org_profile"]
     org, _ = gh_json(f"orgs/{owner}")
-    row(all((org or {}).get(k) == v for k, v in texts["org_profile"].items()), "Organization のプロフィール")
-    row((org or {}).get("two_factor_requirement_enabled") is True, "Organization：2要素認証が必須", "2要素認証を必須にする（手順書 C）")
-    row((org or {}).get("members_can_delete_issues") is True, "Organization：管理者が Issue を消せる", "Member privileges で Issue の削除を許可する（手順書 C）")
-    text = f"公開の後の確かめ（{time.strftime('%Y-%m-%d %H:%M')}）\n" + "\n".join("  " + r for r in rows)
-    if link and not prs:
-        text += f"\n\n試験の PR を作るリンク：\n  {link}"
-    text += ("\n\n人が行うこと：\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(todo, 1))) if todo else "\n\nすべて済んでいます。このファイルを準備の担当に渡してください。"
-    say("\n" + text)
-    out = WORK / "結果_公開後.txt"
-    out.write_text(text + "\n", encoding="utf-8")
-    say(f"\n記録：{out}")
+    diff = {k: x for k, x in prof.items() if (org or {}).get(k) != x}
+    if diff:
+        args = []
+        for k, x in diff.items():
+            args += ["-f", f"{k}={x}"]
+        sh("gh", "api", "-X", "PATCH", f"orgs/{owner}", *args)
+        org, _ = gh_json(f"orgs/{owner}")
+        if any((org or {}).get(k) != x for k, x in prof.items()):
+            stop("Organization のプロフィールを入れられませんでした。もう一度起動してください。")
+        ok("Organization のプロフィールを入れました")
+    v, _ = gh_json(f"repos/{full}")
+    for k, want in REPO_SETTINGS.items():      # 公開の前に設定できなかった項目（自動マージなど）
+        if (v or {}).get(k) == want:
+            continue
+        arg = ["-F", f"{k}={str(want).lower()}"] if isinstance(want, bool) else ["-f", f"{k}={want}"]
+        sh("gh", "api", "-X", "PATCH", f"repos/{full}", *arg)
+        if (gh_json(f"repos/{full}")[0] or {}).get(k) != want:
+            stop(f"公開の後も設定できませんでした：{SETTING_UI[k]}")
+        ok(f"設定しました：{SETTING_UI[k]}")
+    for name, value in VARIABLES.items():
+        cur, _ = gh_json(f"repos/{full}/actions/variables/{name}")
+        if (cur or {}).get("value") == value:
+            continue
+        if cur is None:
+            sh("gh", "api", "-X", "POST", f"repos/{full}/actions/variables", "-f", f"name={name}", "-f", f"value={value}")
+        else:
+            sh("gh", "api", "-X", "PATCH", f"repos/{full}/actions/variables/{name}", "-f", f"value={value}")
+        if (gh_json(f"repos/{full}/actions/variables/{name}")[0] or {}).get("value") != value:
+            stop(f"変数 {name} を設定できませんでした。")
+        ok(f"変数 {name}={value} を設定しました")
+    ap, _ = gh_json(f"repos/{full}/actions/permissions")
+    if not ((ap or {}).get("enabled") and ap.get("allowed_actions") == "all"):
+        sh("gh", "api", "-X", "PUT", f"repos/{full}/actions/permissions", "-F", "enabled=true", "-f", "allowed_actions=all")
+        ap, _ = gh_json(f"repos/{full}/actions/permissions")
+        if not ((ap or {}).get("enabled") and ap.get("allowed_actions") == "all"):
+            stop("Actions を有効にできませんでした。Organization の Settings → Actions → General の Policies で、"
+                 "リポジトリが「Allow all actions and reusable workflows」を選べるようにしてから、もう一度起動してください。")
+        ok("Actions を有効にしました")
+    fk, err = gh_json(f"repos/{full}/actions/permissions/fork-pr-contributor-approval")
+    if fk is None and not ("404" in err or "Not Found" in err):
+        stop(f"フォークからの PR の承認の設定を読めませんでした。もう一度起動してください：{err[:160]}")
+    if fk is not None and fk.get("approval_policy") != "all_external_contributors":
+        sh("gh", "api", "-X", "PUT", f"repos/{full}/actions/permissions/fork-pr-contributor-approval", "-f", "approval_policy=all_external_contributors")
+        if (gh_json(f"repos/{full}/actions/permissions/fork-pr-contributor-approval")[0] or {}).get("approval_policy") != "all_external_contributors":
+            stop("外部の人のフォークからの PR に承認を求める設定ができませんでした。")
+        ok("外部の人のフォークからの PR は、すべて承認が要るようにしました")
+    v, _ = gh_json(f"repos/{tools}")
+    if (v or {}).get("visibility") != "public":
+        code, _, err = sh("gh", "api", "-X", "PATCH", f"repos/{tools}", "-f", "visibility=public")
+        if code or (gh_json(f"repos/{tools}")[0] or {}).get("visibility") != "public":
+            stop(f"{tools} を公開できませんでした：{err[:160]}")
+        ok(f"{tools} を公開しました")
+
+
+def exists(path):
+    """GitHub の上にあるか。→ True／False。通信などのエラーは「無い」と取り違えずに止める。"""
+    code, _, err = sh("gh", "api", path)
+    if code == 0:
+        return True
+    if "404" in err or "Not Found" in err:
+        return False
+    stop(f"GitHub に問い合わせられませんでした（{path}）。しばらくしてから、もう一度起動してください：{err[:160]}")
+
+
+def run_test_pr(full, cfg, texts):
+    """試験：不合格の変更がマージできないことを、PR を作って確かめ、閉じて後片付けまでする。
+    判定の前に閉じられた PR は使わずに作り直す（ブランチが無ければ置き直す）。"""
+    say("\n試験（不合格の変更がマージできないこと）")
+    owner, branch = full.split("/")[0], texts["test_pr"]["branch"]
+    result, numfile = WORK / "試験の結果.txt", WORK / "試験のPR番号.txt"
+
+    def find_pr():
+        prs, _ = gh_json(f"repos/{full}/pulls?state=all&head={owner}:{branch}")
+        prs = prs or []
+        if not prs and numfile.exists():
+            one, _ = gh_json(f"repos/{full}/pulls/{numfile.read_text(encoding='utf-8').strip()}")
+            prs = [one] if one else []
+        opened = [p for p in prs if p.get("state") == "open"]
+        return opened[0] if opened else (prs[0] if prs else None)
+
+    def clean_up(pr):
+        if pr and pr.get("state") == "open":
+            if sh("gh", "api", "-X", "PATCH", f"repos/{full}/pulls/{pr['number']}", "-f", "state=closed")[0]:
+                stop("試験の PR を閉じられませんでした。もう一度起動してください。")
+            ok("試験の PR を閉じました（マージはしていません）")
+        if exists(f"repos/{full}/branches/{branch}"):
+            if sh("gh", "api", "-X", "DELETE", f"repos/{full}/git/refs/heads/{branch}")[0]:
+                stop(f"試験用のブランチ {branch} を消せませんでした。もう一度起動してください。")
+            ok(f"試験用のブランチ {branch} を消しました")
+
+    def analyze_of(sha):
+        cr, _ = gh_json(f"repos/{full}/commits/{sha}/check-runs?check_name=analyze")
+        an = [c for c in (cr or {}).get("check_runs", []) if c.get("name") == "analyze"]
+        return an[0] if an else None
+
+    if result.exists():      # 判定は済み：後片付けだけ
+        clean_up(find_pr())
+        ok("試験：済み")
+        return
+    pr, old_sha = find_pr(), None
+    if pr and pr.get("state") != "open":
+        an = analyze_of(pr["head"]["sha"])
+        if pr.get("merged_at"):
+            stop(f"試験の PR がマージされています。運用を始めず、準備の担当に連絡してください：{pr['html_url']}")
+        if an and an.get("status") == "completed" and an.get("conclusion") == "failure" and rules_ok(full):
+            # 前に済んだ試験（記録だけが無い。別のコンピューターで起動した等）：やり直さずに、済んだものとして記録する
+            result.write_text(f"試験の PR：{pr['html_url']}（前に済んだもの）\nanalyze：{an.get('html_url')}（不合格）\n"
+                              "マージ：できない（規則が analyze を必須とし、analyze が不合格）\n", encoding="utf-8")
+            numfile.write_text(str(pr["number"]) + "\n", encoding="utf-8")
+            clean_up(pr)
+            ok("試験：済み（前に済んだ試験の結果を記録しました）")
+            return
+        say("  前の試験の PR は、判定の前に閉じられていました。新しいコミットで作り直します。")
+        old_sha = pr["head"]["sha"]
+        pr = None
+        numfile.unlink(missing_ok=True)
+        if exists(f"repos/{full}/branches/{branch}"):      # 古いコミットのままだと、前の判定（取り消し）を拾うことがある
+            if sh("gh", "api", "-X", "DELETE", f"repos/{full}/git/refs/heads/{branch}")[0]:
+                stop(f"試験用のブランチ {branch} を作り直せませんでした。もう一度起動してください。")
+    if pr is None:
+        if not exists(f"repos/{full}/branches/{branch}"):
+            push_test_branch(full, cfg, texts, avoid=old_sha)
+        info = json.loads((WORK / "試験の建物.json").read_text(encoding="utf-8")) if (WORK / "試験の建物.json").exists() else {"building": "-", "old": "-"}
+        body = texts["test_pr"]["body"].replace("{building}", info["building"]).replace("{old}", info["old"])
+        out = sh("gh", "api", "-X", "POST", f"repos/{full}/pulls", "-f", f"title={texts['test_pr']['title']}", "-f", f"body={body}",
+                 "-f", f"head={branch}", "-f", "base=main")
+        if out[0]:
+            stop(f"試験の PR を作れませんでした。もう一度起動してください：{out[2][:160]}")
+        pr = json.loads(out[1])
+        ok(f"試験の PR を作りました：{pr['html_url']}")
+    numfile.write_text(str(pr["number"]) + "\n", encoding="utf-8")
+    def redo(why):      # 使える判定が無い試験の PR：閉じて消し、次の起動で新しいコミットから作り直す
+        clean_up(pr)
+        numfile.unlink(missing_ok=True)
+        stop(f"{why}もう一度起動すると、試験を作り直します。")
+
+    t0, shown = time.monotonic(), -1
+    while True:
+        an1 = analyze_of(pr["head"]["sha"])
+        an = [an1] if an1 else []
+        if an and an[0].get("status") == "completed":
+            break
+        waited = int(time.monotonic() - t0)
+        if waited > WAIT_LIMIT:
+            if not an:
+                redo("試験の PR に、自動検査（analyze）が 30 分たっても始まりませんでした。")
+            stop("自動検査（analyze）が 30 分たっても終わりません。しばらくしてから、もう一度起動してください（待ちの続きから始めます）。")
+        if waited // 60 != shown:
+            shown = waited // 60
+            say(f"  自動検査（analyze）の結果を待っています（{shown} 分）…")
+        time.sleep(POLL)
+    concl = an[0].get("conclusion")
+    if concl not in ("failure", "success"):      # 取り消し・時間切れなど：判定になっていない
+        redo(f"自動検査（analyze）が判定に至りませんでした（{concl}）。")
+    if concl != "failure":
+        stop(f"不正な値なのに、自動検査が不合格になりません（{concl}）。運用を始めず、準備の担当に連絡してください。試験の PR は残してあります：{pr['html_url']}")
+    state = None
+    for _ in range(12):      # GitHub がマージできるかを決めるまで、少し時間がかかることがある
+        state = (gh_json(f"repos/{full}/pulls/{pr['number']}")[0] or {}).get("mergeable_state")
+        if state not in (None, "unknown"):
+            break
+        time.sleep(POLL)
+    if state in ("dirty", "behind"):      # main と食い違った：閉じて消し、次の起動で作り直す
+        clean_up(pr)
+        stop("試験の PR が main と食い違いました（自動検査は不合格でした）。もう一度起動すると、規則を確かめて試験を終えます。")
+    if state in (None, "unknown"):
+        stop("GitHub が、試験の PR をマージできるかどうかをまだ決めていません。しばらくしてから、もう一度起動してください（試験の続きから始めます）。")
+    if state != "blocked":
+        stop(f"検査が不合格なのに、マージできる状態です（{state}）。運用を始めず、準備の担当に連絡してください。試験の PR は残してあります：{pr['html_url']}")
+    if not rules_ok(full):      # 「マージできない」のが、analyze を必須とする規則によることを確かめる
+        stop(f"main の規則が analyze を必須としていません。運用を始めず、準備の担当に連絡してください。試験の PR は残してあります：{pr['html_url']}")
+    result.write_text(f"試験の PR：{pr['html_url']}\nanalyze：{an[0].get('html_url')}（不合格）\n"
+                      f"マージ：できない（{state}。規則が analyze を必須とし、analyze が不合格）\n", encoding="utf-8")
+    ok("試験の結果：自動検査は不合格、マージはできない（意図どおり）")
+    clean_up(pr)
+
+
+def pages_optional(full):
+    """建物の履歴のページ（任意）。→ 済めば True、入れないなら False。"""
+    if gh_json(f"repos/{full}/pages")[0] is not None:
+        ok("建物の履歴のページ：済み")
+        return True
+    say("\n建物の履歴のページ（任意。建物 ID ごとの変更の履歴を見るページを公開します）  y：入れる、Enter：入れない、q：中断")
+    v = read().lower()
+    if v == "q":
+        quit_here()
+    if v != "y":
+        say("  入れませんでした（後でも入れられます）。")
+        return False
+    code, _, err = sh("gh", "api", "-X", "POST", f"repos/{full}/pages", "-f", "build_type=workflow")
+    if code:
+        say(f"  入れられませんでした（後でも入れられます）：{err[:120]}")
+        return False
+    if sh("gh", "api", "-X", "POST", f"repos/{full}/actions/workflows/history-index.yml/dispatches", "-f", "ref=main")[0]:
+        say("  ページの設定はしましたが、作成を始められませんでした（Actions の「Building history index (Pages)」を実行すると作られます）。")
+    else:
+        ok("建物の履歴のページを入れました（できあがるまで数分かかります）")
+    return True
+
+
+def publish_flow(full, tools, cfg, texts):
+    """公開の前の人の設定 → 公開の判断 → 公開と直後の設定 → 試験 → 残りの設定 → 完了。何度起動しても、済んだところは飛ばす。
+    人の設定は後回しにできる。公開に効く設定は公開の直前にもう一度、残ったものは最後にもう一度聞き、それでも残れば「設定残」として示して終わる。"""
+    owner = full.split("/")[0]
+    v, err = gh_json(f"repos/{full}")
+    if v is None:
+        stop(f"{full} の状態を読めませんでした。しばらくしてから、もう一度起動してください：{err[:160]}")
+    public = v.get("visibility") == "public"
+    if public:
+        ensure_ruleset(full)      # 人に聞く前に（公開の直後に止まった場合、規則のない時間を延ばさない）
+    names = {"two_factor": "2要素認証を必須にする", "delete_issues": "管理者が Issue を消せるようにする",
+             "second": "2 人目の担当者を加える", "site": "プロフィールに区の公式サイトの URL を入れる"}
+    items = {"two_factor": lambda: item_two_factor(owner), "delete_issues": lambda: item_delete_issues(owner),
+             "second": lambda: item_second_person(full, owner), "site": lambda: site_url(owner, again=True)}
+    at_public = ("two_factor", "delete_issues", "second")      # 公開した時点から効く設定
+    say("\n人が行う設定（済んでいるものは飛ばします。後回しにもできます）")
+    left = [k for k in at_public if not items[k]()]
+    if not site_url(owner):
+        left.append("site")
+    if not public:
+        readme_optional(full)
+        again = [k for k in left if k in at_public]
+        if again:
+            say("\n公開の前に、もう一度：まだの設定があります（公開した時点から効く設定です。後回しにもできます）")
+            left = [k for k in left if k not in again] + [k for k in again if not items[k]()]
+        decide_public(full, tools, [names[k] for k in left])
+    publish(full, tools, texts)
+    run_test_pr(full, cfg, texts)
+    pages_done = pages_optional(full)
+    if left:      # 完走した後に、残りをもう一度だけ
+        say("\n最後に、まだの設定をもう一度（後回しにもできます。後で起動し直しても設定できます）")
+        left = [k for k in left if not items[k]()]
+    say("\n完了")
+    check_public(full, tools, cfg, texts, left=[names[k] for k in left] + ([] if pages_done else ["（任意）建物の履歴のページ"]))
 
 
 def summary(full, tools, t0):
@@ -883,8 +1333,7 @@ def main():
     LOG = WORK / f"log_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     say("区の公式リポへの積み上げ（最初のコミットから、各年度のリリースまで）")
     want_delete = "--no-delete" not in sys.argv
-    checking = "--check" in sys.argv
-    login, uid, scopes, bad = preflight(want_delete, org=not checking and "--tools-only" not in sys.argv)
+    login, uid, scopes, bad = preflight(want_delete, org="--tools-only" not in sys.argv)      # --check（start_check.cmd）も、いまは start.cmd と同じ動き
     cfg = json.loads((HERE / "city_overlay" / "4dcitygml.json").read_text(encoding="utf-8"))
     texts = json.loads((HERE / "city_overlay" / "pr_texts.json").read_text(encoding="utf-8"))
     full, tools = cfg["repo"], texts["tools_repo"]
@@ -896,17 +1345,18 @@ def main():
         push_tools(tools, login, uid, bad)
         say(f"\n完了しました：https://github.com/{tools}（非公開のままです）")
         return
-    if checking:      # 公開の後の確かめ（読み取るだけ）
-        check_public(full, tools, cfg, texts)
-        return
     exp = load_kit(HERE)
     global NEXT
-    NEXT = ("画面での確認、4dcitygml の導入、公開への切り替えと、その後の設定。" if exp.get("_until") else
-            "上の「公開の前の点検」（" + str(WORK / "公開前の点検.txt") + "）を見たうえで、手順書（導入と公開の手順書.html）の B から進めてください。")
+    NEXT = "画面での確認、4dcitygml の導入、公開への切り替えと、その後の設定。"
+    info, err = repo_info(full)
+    if info is None and "Could not resolve" not in err:
+        stop(f"{full} の状態を読めませんでした。しばらくしてから、もう一度起動してください：{err[:160]}")
+    public = bool(info) and not info["isPrivate"]
 
     say("\n2. 確認")
     say(f"  GitHub のアカウント：{login}\n  データのリポ：{full}\n  道具のリポ：  {tools}\n  （無ければ、空の非公開リポとして作ります）\n"
-        f"  手順 {len(exp['steps'])}、リリース {len(exp['tags'])}。" + ("積み上げは済んでいるので、導入と公開の前の設定だけです（10〜20 分）。" if releases_done(full, exp) else
+        f"  手順 {len(exp['steps'])}、リリース {len(exp['tags'])}。" + ("公開済みなので、公開の後の設定と試験から続けます。" if public else
+                                                                 "積み上げは済んでいるので、導入・公開の前の設定・公開まで進めます（20〜40 分。途中で何回か入力を求めます）。" if releases_done(full, exp) else
                                                                  "5〜7 時間かかります。電源につなぎ、ノートの蓋は閉じないでください。"))
     conf = WORK / "confirmed.txt"
     if not conf.exists() or conf.read_text(encoding="utf-8") != f"{login} {full}":
@@ -920,15 +1370,25 @@ def main():
     autostart(True)
     try:
         git_auth()
-        if releases_done(full, exp):      # 6つのリリースまで積み上げ済み：GitHub への一連の操作は確かめられているので、自己診断は省く
-            ok("積み上げ（6つのリリースまで）は済んでいるので、自己診断は省きます")
+        if public:      # 公開済み：まず規則（公開の直後に止まった場合に備える）。導入まで済んでいることを読み取りで確かめ、公開の後の設定から続ける
+            ensure_ruleset(full)
+            clone = setup_clone("citygml", full, login, uid, HERE)
+            if not intro_done(clone, exp):
+                stop(f"{full} は公開済みですが、導入まで済んでいません。準備の担当に連絡してください。")
+            ok("積み上げと導入：済み（公開済み）")
+            push_tools(tools, login, uid, bad)
         else:
-            selftest(owner, login, uid, scopes)
-        say("\n4. 本番の積み上げ")
-        stack(HERE, "citygml", full, login, uid, "本番")
-        push_tools(tools, login, uid, bad)
-        if not exp.get("_until"):      # 導入まで済んだ後だけ（積み上げの途中で止める回は、公開の前の設定をしない）
-            prepublic(full, cfg, texts, exp)
+            if releases_done(full, exp):      # 6つのリリースまで積み上げ済み：GitHub への一連の操作は確かめられているので、自己診断は省く
+                ok("積み上げ（6つのリリースまで）は済んでいるので、自己診断は省きます")
+            else:
+                selftest(owner, login, uid, scopes)
+            say("\n4. 本番の積み上げ")
+            stack(HERE, "citygml", full, login, uid, "本番")
+            push_tools(tools, login, uid, bad)
+            if not exp.get("_until"):      # 導入まで済んだ後だけ（積み上げの途中で止める回は、公開の前の設定をしない）
+                prepublic(full, cfg, texts, exp)
+        if not exp.get("_until"):
+            publish_flow(full, tools, cfg, texts)
     except SystemExit as e:
         if e.code not in (0, None):      # 人が見る必要のある止まり方：再起動の後に自動で始めない
             autostart(False)
@@ -936,14 +1396,19 @@ def main():
     finally:
         wake()
     autostart(False)
-    summary(full, tools, t0)
+    if exp.get("_until"):
+        summary(full, tools, t0)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (SystemExit, KeyboardInterrupt):
+    except SystemExit:
         raise
+    except KeyboardInterrupt:
+        say("\n中断しました。もう一度起動すると、ここから続けます。")
+        autostart(False)
+        sys.exit(130)
     except Exception:      # 想定していない失敗：理由を記録に残して止める（再起動の後に自動では始めない）
         import traceback
         say(f"\n[止めました] 想定していないエラーです。この画面の内容（{LOG}）を準備の担当に伝えてください。\n\n{traceback.format_exc()}")
