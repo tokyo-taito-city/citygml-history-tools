@@ -461,6 +461,21 @@ def stack(kit, name, full, login, uid, label):
 REPO_SETTINGS = {"has_issues": True, "allow_merge_commit": True, "allow_squash_merge": True, "allow_rebase_merge": False,
                  "allow_auto_merge": True, "delete_branch_on_merge": True, "allow_update_branch": False,
                  "pull_request_creation_policy": "collaborators_only"}      # プルリクエストを作れるのは共同作業者だけ（提案は Issue で届く）
+# 各設定の、GitHub の画面での場所と言葉（公開の後に人が設定するとき、start_check が示す）
+SETTING_UI = {
+    "has_issues": "Settings → General → Features の「Issues」にチェック",
+    "pull_request_creation_policy": "Settings → General → Features の「Pull requests」の選択肢で「Collaborators only」",
+    "allow_merge_commit": "Settings → General → Pull Requests の「Allow merge commits」にチェック",
+    "allow_squash_merge": "Settings → General → Pull Requests の「Allow squash merging」にチェック",
+    "allow_rebase_merge": "Settings → General → Pull Requests の「Allow rebase merging」を外す",
+    "allow_update_branch": "Settings → General → Pull Requests の「Always suggest updating pull request branches」を外す",
+    "allow_auto_merge": "Settings → General → Pull Requests の「Allow auto-merge」にチェック",
+    "delete_branch_on_merge": "Settings → General → Pull Requests の「Automatically delete head branches」にチェック",
+    "var:CITYGML_STRICT_GATE": "Settings → Secrets and variables → Actions → Variables で、CITYGML_STRICT_GATE を 1 に",
+}
+# 非公開の間は設定できないとわかっている項目（無料プランの Organization。2026-12-01、自動マージがグレーアウトして判明）。公開の後に人が設定する
+PUBLIC_ONLY = {"allow_auto_merge"}
+
 LABELS = [("tooling", "5319e7", ".github/ の下を変えるプルリクエスト（区の担当者が付ける）"),
           ("texture-override", "d93f0b", "既存のテクスチャ画像を同じ名前で置き換える例外（区の担当者が付ける）"),
           ("identity-review", "0e8a16", "建物の同一性の結び付けの一括の提出（区の担当者が付ける）")]
@@ -558,22 +573,24 @@ def prepublic(full, cfg, texts, exp):
         stop(f"リポの設定を読めません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
     if v.get("visibility") != "private":
         stop(f"{full} は既に非公開ではありません（{v.get('visibility')}）。公開の前の設定は、非公開の間に行うものです。手順書の D から進めてください。")
-    # (1) リポの設定（手順書 C-2）
-    diff = {k: want for k, want in REPO_SETTINGS.items() if v.get(k) != want}
-    if diff:
-        args = []
-        for k, want in diff.items():
-            args += ["-F", f"{k}={str(want).lower()}"] if isinstance(want, bool) else ["-f", f"{k}={want}"]
-        code, _, err = sh("gh", "api", "-X", "PATCH", f"repos/{full}", *args)
-        if code:
-            stop(f"リポの設定を変えられません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
-        v, _ = gh_json(f"repos/{full}")
-        bad = [k for k, want in REPO_SETTINGS.items() if (v or {}).get(k) != want]
-        if bad:
-            stop(f"リポの設定が反映されていません：{'、'.join(bad)}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
-        ok("リポの設定（Issues、プルリクエストの作成は共同作業者だけ、マージの方法、自動マージ、ブランチの更新の提案は無効、マージ後にブランチを消す）を行った")
-    else:
-        ok("リポの設定は済み")
+    # (1) リポの設定（手順書 A の③）。1項目ずつ試し、非公開の間に設定できない項目は止まらずに「公開の後に設定する項目」に回す
+    deferred = []      # (設定の名前, 理由)
+    done_now = []
+    for k, want in REPO_SETTINGS.items():
+        if v.get(k) == want:
+            continue
+        if k in PUBLIC_ONLY:
+            deferred.append((k, "非公開の間は設定できない"))
+            continue
+        arg = ["-F", f"{k}={str(want).lower()}"] if isinstance(want, bool) else ["-f", f"{k}={want}"]
+        code, _, err = sh("gh", "api", "-X", "PATCH", f"repos/{full}", *arg)
+        got, _ = gh_json(f"repos/{full}")
+        if code or (got or {}).get(k) != want:
+            deferred.append((k, "非公開の間に設定できなかった" + (f"（{err[:120]}）" if code and err else "")))
+        else:
+            done_now.append(k)
+    ok("リポの設定：" + ("済み" if not done_now else f"{len(done_now)} 項目を設定した") +
+       (f"（公開の後に設定する項目 {len(deferred)}：{'、'.join(k for k, _ in deferred)}）" if deferred else ""))
     # (2) ラベル（手順書 C-3）
     made = []
     for name, color, desc in LABELS:
@@ -593,8 +610,9 @@ def prepublic(full, cfg, texts, exp):
         else:
             ok(f"変数 {name}={value} は済み")
             continue
-        if code:
-            stop(f"変数 {name} を設定できません：{err[:200]}\n手で設定する場合は、手順書 A の「スクリプトが止まったときに、手で設定する場合」を開いてください。")
+        if code:      # 非公開の間に作れなければ、公開の後に設定する項目に回す
+            deferred.append((f"var:{name}", "非公開の間に設定できなかった" + (f"（{err[:120]}）" if err else "")))
+            continue
         ok(f"変数 {name}={value} を設定した")
     if gh_json(f"repos/{full}/actions/variables/CITYGML_CI")[0] is not None:
         stop("変数 CITYGML_CI があります。自動検査が止まるので、Settings → Secrets and variables → Actions → Variables で消してから、もう一度起動してください。")
@@ -675,9 +693,14 @@ def prepublic(full, cfg, texts, exp):
     n = len(collab or [])
     row(n >= 2, f"書き込める人 {n} 人（2 人以上）", "書き込める人を 2 人以上にする（提案者本人の OK は数えないため。手順書 C-1）")
     rows.append("確認  README の表示は、画面で読んで確かめてください（手順書 B）")
+    for k, why in deferred:
+        rows.append(f"公開後 {SETTING_UI[k]}（{why}。手順書 D-1b で設定）")
+    (WORK / "公開後に設定する項目.txt").write_text("".join(f"{SETTING_UI[k]}\n" for k, _ in deferred), encoding="utf-8")
     text = "公開の前の点検（" + time.strftime("%Y-%m-%d %H:%M") + "）\n" + "\n".join("  " + r for r in rows)
     if todo:
         text += "\n\n公開の前に、人が行うこと：\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(todo, 1))
+    if deferred:
+        text += "\n\n公開した直後に、人が行うこと（手順書 D-1b）：\n" + "\n".join(f"  ・{SETTING_UI[k]}" for k, _ in deferred)
     say("\n" + text)
     (WORK / "公開前の点検.txt").write_text(text + "\n", encoding="utf-8")
     return todo
@@ -764,8 +787,10 @@ def check_public(full, tools, cfg, texts):
         v, _ = gh_json(f"repos/{name}")
         row((v or {}).get("visibility") == "public", f"{name} が公開", f"{name} を公開に切り替える（手順書 D-1）")
     v, _ = gh_json(f"repos/{full}")
-    row(all((v or {}).get(k) == want for k, want in REPO_SETTINGS.items()), "リポの設定（Issues、プルリクエストの作成は共同作業者だけ、マージの方法、自動マージ、ブランチの更新の提案は無効、マージ後にブランチを消す）",
-        "リポの設定が変わっています。準備の担当に連絡してください。")
+    off = [k for k, want in REPO_SETTINGS.items() if (v or {}).get(k) != want]
+    row(not off, "リポの設定（Issues、プルリクエストの作成は共同作業者だけ、マージの方法、自動マージ、ブランチの更新の提案は無効、マージ後にブランチを消す）")
+    for k in off:
+        todo.append(f"{SETTING_UI[k]}（手順書 D-1b）")
     ap, _ = gh_json(f"repos/{full}/actions/permissions")
     row(bool((ap or {}).get("enabled")), "Actions が有効", "Actions を有効にする（手順書 D-2）")
     fk, _ = gh_json(f"repos/{full}/actions/permissions/fork-pr-contributor-approval")
@@ -774,7 +799,7 @@ def check_public(full, tools, cfg, texts):
     else:
         row(fk.get("approval_policy") == "all_external_contributors", "外部の人のフォークからの PR は、すべて承認が要る", "手順書 D-2 の承認の設定をする")
     var, _ = gh_json(f"repos/{full}/actions/variables/CITYGML_STRICT_GATE")
-    row((var or {}).get("value") == "1", "変数 CITYGML_STRICT_GATE=1", "変数 CITYGML_STRICT_GATE を 1 にする")
+    row((var or {}).get("value") == "1", "変数 CITYGML_STRICT_GATE=1", f"{SETTING_UI['var:CITYGML_STRICT_GATE']}（手順書 D-1b）")
     row(gh_json(f"repos/{full}/actions/variables/CITYGML_CI")[0] is None, "変数 CITYGML_CI がない", "変数 CITYGML_CI を消す")
     rules, _ = gh_json(f"repos/{full}/rules/branches/main")
     by = {}
